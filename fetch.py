@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch payments, receipts, and DC bills from the IFMS Portal."""
+"""Fetch payments, receipts, and DC bills from the IFMS Portal and the Works Bill Portal."""
 
 import argparse
 import calendar
@@ -26,12 +26,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BASE_URL = "https://account.bbmpgov.in/vsswb/vss00CvStatusData.php"
-RAW_DIR = Path("raw")
-DATA_DIR = Path("data")
-PENDING_FILE = RAW_DIR / "pending-details.json"
+IFMS_BASE_URL = "https://account.bbmpgov.in/vsswb/vss00CvStatusData.php"
+PUBLIC_VIEW_BASE_URL = "https://account.bbmpgov.in/PublicView/vss00CvStatusData.php"
+PUBLIC_VIEW_HOME_URL = "https://account.bbmpgov.in/PublicView/?l=1"
 
-FIRST_YEAR = 2014
+# The portal answers requests made without a primed session with this error.
+SESSION_ERROR = "dgLanguage"
+
+# PublicView detail endpoints, keyed by the name each response is stored under.
+PUBLIC_VIEW_DETAIL_ACTIONS = {
+    "details": ("POST", "LoadWorksbillDetails"),
+    "approval_levels": ("GET", "LoadGridApprovalLevels"),
+    "files": ("POST", "LoadWBFiles"),
+}
+
 MAX_CONSECUTIVE_FAILURES = 5
 FAILURE_BACKOFF_SECONDS = 60
 ROW_KEY = {"payments": "work_bill_id", "receipts": "receipt_id", "dc_bills": "dc_bill_id"}
@@ -62,7 +70,6 @@ HEADERS = {
     "Content-Type": "application/x-www-form-urlencoded",
     "X-Requested-With": "XMLHttpRequest",
     "Connection": "keep-alive",
-    "Referer": "https://account.bbmpgov.in/vsswb/",
     "Sec-Fetch-Dest": "empty",
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "same-origin",
@@ -163,24 +170,22 @@ def _dc_bill_endpoints(entry):
     }
 
 
-DATA_TYPES = {
-    "payments": {
-        "action": "LoadPaymentGridData", "suffix": "", "wards": True, "zones": False,
-        "endpoints": _payment_endpoints,
-    },
-    "receipts": {
-        "action": "LoadReceiptsGridData", "suffix": "Receipts", "wards": True, "zones": False,
-        "endpoints": _receipt_endpoints,
-    },
-    "dc_bills": {
-        "action": "LoadDCBillGridData", "suffix": "DCBill", "wards": False, "zones": True,
-        "endpoints": _dc_bill_endpoints,
-    },
-}
+def _public_view_id(entry):
+    return str((entry or {}).get("wbid") or "")
 
 
-def _list_url(data_type, date_from, date_to, ward_id=None):
-    """Build a monthly, yearly, or single-ward list request."""
+def _public_view_endpoints(entry):
+    work_bill_id = _public_view_id(entry)
+    if not work_bill_id:
+        return None
+    return {
+        key: (method, _url(action, pWorkBillID=work_bill_id))
+        for key, (method, action) in PUBLIC_VIEW_DETAIL_ACTIONS.items()
+    }
+
+
+def _ifms_list_url(data_type, date_from, date_to, ward_id=None):
+    """Build a monthly, yearly, or single-ward IFMS list request."""
     cfg = DATA_TYPES[data_type]
     suffix = cfg["suffix"]
     params = {
@@ -197,7 +202,111 @@ def _list_url(data_type, date_from, date_to, ward_id=None):
     return _url(cfg["action"], **params, **_paging(5))
 
 
+def _public_view_list_url(data_type, date_from, date_to, ward_id=None):
+    """Build an unfiltered PublicView list of the bills registered in a range.
+
+    pOrderBy picks the date the range filters on: 1 the work order, 2 the
+    Detailed Bill Register. Filtering on the register date rather than the RTGS
+    date makes a monthly list the bills registered that month, disbursed or not.
+    """
+    return _url(
+        "LoadPaymentGridData",
+        pCriteria="", pDateFrom=date_from, pDateTo=date_to, pDateType="pDT",
+        pDateFilterYN="true", pOrderBy=2, pFinancialYearID=-1, pBudgetHeadID=-1,
+        pDDOIDs=-1, pWardIDs="", pWardID=-1,
+    )
+
+
+# --- Sources ----------------------------------------------------------------
+
+# Each source supplies its endpoints, its on-disk namespace, and the data types
+# it publishes. Switching sources rebinds the module globals they configure.
+
+SOURCES = {
+    "ifms": {
+        "base_url": IFMS_BASE_URL,
+        "referer": "https://account.bbmpgov.in/vsswb/",
+        "home_url": None,
+        "raw_dir": Path("raw"),
+        "data_dir": Path("data"),
+        "first_year": 2014,
+        "entry_id": lambda entry: str(entry.get("id", "")),
+        "list_url": _ifms_list_url,
+        "data_types": {
+            "payments": {
+                "action": "LoadPaymentGridData", "suffix": "", "wards": True, "zones": False,
+                "endpoints": _payment_endpoints,
+            },
+            "receipts": {
+                "action": "LoadReceiptsGridData", "suffix": "Receipts", "wards": True,
+                "zones": False, "endpoints": _receipt_endpoints,
+            },
+            "dc_bills": {
+                "action": "LoadDCBillGridData", "suffix": "DCBill", "wards": False,
+                "zones": True, "endpoints": _dc_bill_endpoints,
+            },
+        },
+    },
+    "publicview": {
+        "base_url": PUBLIC_VIEW_BASE_URL,
+        "referer": PUBLIC_VIEW_HOME_URL,
+        "home_url": PUBLIC_VIEW_HOME_URL,
+        "raw_dir": Path("raw") / "publicview",
+        "data_dir": Path("data"),
+        "first_year": 2010,
+        "entry_id": _public_view_id,
+        "list_url": _public_view_list_url,
+        # Wards ride along in each list row, so no per-ward crawl is needed.
+        "data_types": {
+            "payments": {
+                "wards": False, "endpoints": _public_view_endpoints, "slug": "bills",
+            },
+        },
+    },
+}
+DEFAULT_SOURCE = "publicview"
+
+
+def use_source(name):
+    """Point the module at one source's endpoints, paths, and data types."""
+    global SOURCE, BASE_URL, RAW_DIR, DATA_DIR, PENDING_FILE, DATA_TYPES, FIRST_YEAR
+    SOURCE = SOURCES[name]
+    BASE_URL = SOURCE["base_url"]
+    RAW_DIR = SOURCE["raw_dir"]
+    DATA_DIR = SOURCE["data_dir"]
+    PENDING_FILE = RAW_DIR / "pending-details.json"
+    DATA_TYPES = SOURCE["data_types"]
+    FIRST_YEAR = SOURCE["first_year"]
+    HEADERS["Referer"] = SOURCE["referer"]
+
+
+use_source(DEFAULT_SOURCE)
+
+
+def _list_url(data_type, date_from, date_to, ward_id=None):
+    return SOURCE["list_url"](data_type, date_from, date_to, ward_id)
+
+
 # --- HTTP and storage -------------------------------------------------------
+
+
+SESSION = requests.Session()
+
+
+def prime_session():
+    """Open the portal's landing page, which is what grants a usable session."""
+    home = SOURCE["home_url"]
+    if not home:
+        return
+    try:
+        SESSION.get(home, headers=HEADERS, timeout=60, verify=False)
+    except requests.RequestException as exc:
+        logger.warning(f"Could not prime a session at {home}: {exc}")
+
+
+def _portal_error(result):
+    """The portal reports failures as HTTP 200 with an rError body."""
+    return result.get("rError") if isinstance(result, dict) else None
 
 
 def make_request(url, method="GET", max_retries=5, timeout=300):
@@ -206,13 +315,21 @@ def make_request(url, method="GET", max_retries=5, timeout=300):
             headers = dict(HEADERS)
             if method == "POST":
                 headers["Content-Length"] = "0"
-            request = requests.post if method == "POST" else requests.get
-            response = request(url, headers=headers, timeout=timeout, verify=False)
-            if response.status_code == 200:
-                return response.json()
-            logger.warning(
-                f"HTTP {response.status_code} for {url} (attempt {attempt}/{max_retries})"
+            response = SESSION.request(
+                method, url, headers=headers, timeout=timeout, verify=False
             )
+            if response.status_code == 200:
+                result = response.json()
+                error = _portal_error(result)
+                if error is None:
+                    return result
+                logger.warning(f"Portal error for {url}: {error}")
+                if SESSION_ERROR in str(error):
+                    prime_session()
+            else:
+                logger.warning(
+                    f"HTTP {response.status_code} for {url} (attempt {attempt}/{max_retries})"
+                )
         except requests.exceptions.SSLError as exc:
             logger.error(f"SSL error for {url}: {exc}")
             return None
@@ -337,14 +454,14 @@ def fetch_month_list(data_type, date):
 
 
 def _entry_id(entry):
-    return str(entry.get("id", ""))
+    return SOURCE["entry_id"](entry)
 
 
 def _entry_map(records):
     return {
-        _entry_id(entry): entry
+        entry_id: entry
         for entry in records or []
-        if isinstance(entry, dict) and entry.get("id") is not None
+        if isinstance(entry, dict) and (entry_id := _entry_id(entry))
     }
 
 
@@ -604,7 +721,8 @@ def fetch_all_details(months, data_types, changed, workers, refresh_all, existin
 
 def existing_detail_ids(data_type):
     """Read IDs already backed by detail rows from the full Parquet."""
-    path = DATA_DIR / "full" / f"{data_type.replace('_', '-')}.parquet"
+    slug = DATA_TYPES[data_type].get("slug") or data_type.replace("_", "-")
+    path = DATA_DIR / "full" / f"{slug}.parquet"
     if not path.exists():
         return set()
     try:
@@ -635,8 +753,8 @@ def existing_detail_ids(data_type):
 # --- CLI --------------------------------------------------------------------
 
 
-def run_parse(data_types):
-    cmd = [sys.executable, "parse.py", "--types", ",".join(data_types)]
+def run_parse(source, data_types):
+    cmd = [sys.executable, "parse.py", "--source", source, "--types", ",".join(data_types)]
     _log_section(f"Parsing: {' '.join(cmd)}")
     return subprocess.run(cmd, check=False).returncode
 
@@ -656,6 +774,10 @@ def _csv_choices(allowed, label):
         return items
     parse.__name__ = label
     return parse
+
+
+def _csv_list(value):
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 def _periods(value):
@@ -694,8 +816,12 @@ def _parse_args(argv):
         "--recent", type=_positive, metavar="N", help="Process only the latest N calendar months"
     )
     parser.add_argument(
-        "--types", type=_csv_choices(DATA_TYPES, "types"), default=list(DATA_TYPES),
-        help="Comma-separated data types",
+        "--source", choices=sorted(SOURCES), default=DEFAULT_SOURCE,
+        help="Upstream portal to fetch from",
+    )
+    parser.add_argument(
+        "--types", type=_csv_list, default=None,
+        help="Comma-separated data types (default: every type the source publishes)",
     )
     parser.add_argument(
         "--skip", type=_csv_choices(("lists", "wards", "details"), "stages"), default=[],
@@ -711,7 +837,15 @@ def _parse_args(argv):
     parser.add_argument(
         "--parse", action="store_true", help="Update Parquet and CSV outputs after fetching"
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    use_source(args.source)
+    args.types = args.types or list(DATA_TYPES)
+    if unknown := sorted(set(args.types) - set(DATA_TYPES)):
+        parser.error(
+            f"source {args.source} does not publish: {','.join(unknown)} "
+            f"(available: {','.join(DATA_TYPES)})"
+        )
+    return args
 
 
 def main(argv=None):
@@ -721,7 +855,10 @@ def main(argv=None):
         logger.warning("No months to process")
         return 0
 
-    logger.info(f"Processing {len(months)} months for: {', '.join(args.types)}")
+    prime_session()
+    logger.info(
+        f"Source {args.source}: processing {len(months)} months for: {', '.join(args.types)}"
+    )
     if args.skip:
         logger.info(f"Skipping: {', '.join(args.skip)}")
 
@@ -754,7 +891,7 @@ def main(argv=None):
         if failures:
             logger.error(f"Fetch incomplete ({failures:,} failed request(s)); parsing skipped")
         else:
-            failures += int(run_parse(args.types) != 0)
+            failures += int(run_parse(args.source, args.types) != 0)
 
     if failures:
         _log_section(f"Incomplete: {failures:,} failure(s)", logging.ERROR)

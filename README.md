@@ -1,25 +1,36 @@
 # blr-municipal-accounts
 
-Tidy dataset of municipal accounts for Bengaluru. Payments, receipt and DC bills for BBMP/GBA, sourced from the [IFMS Portal](https://account.bbmpgov.in/vsswb/).
+Tidy dataset of municipal accounts for Bengaluru. Works bills, payments, receipts and DC bills for BBMP/GBA, sourced from the [IFMS Portal](https://account.bbmpgov.in/vsswb/) and the [Works Bill Portal](https://account.bbmpgov.in/PublicView/?l=1).
 
 View the raw dataset for:
+- [Bills](https://hyparam.github.io/demos/hyparquet/?key=https%3A%2F%2Fraw.githubusercontent.com%2FVonter%2Fblr-municipal-accounts%2Fmain%2Fdata%2Fbills.parquet)
 - [Payments](https://hyparam.github.io/demos/hyparquet/?key=https%3A%2F%2Fraw.githubusercontent.com%2FVonter%2Fblr-municipal-accounts%2Fmain%2Fdata%2Fpayments.parquet)
 - [Receipts](https://hyparam.github.io/demos/hyparquet/?key=https%3A%2F%2Fraw.githubusercontent.com%2FVonter%2Fblr-municipal-accounts%2Fmain%2Fdata%2Freceipts.parquet)
 - [DC Bills](https://hyparam.github.io/demos/hyparquet/?key=https%3A%2F%2Fraw.githubusercontent.com%2FVonter%2Fblr-municipal-accounts%2Fmain%2Fdata%2Fdc-bills.parquet)
 
 ## Data
 
-Three datasets are published, each as a Parquet file and an equivalent zipped CSV:
+Four datasets are published, each as a Parquet file and an equivalent zipped CSV:
 
+* Bills: [bills.parquet](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/bills.parquet) and [bills.csv.zip](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/bills.csv.zip)
 * Payments: [payments.parquet](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/payments.parquet) and [payments.csv.zip](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/payments.csv.zip)
 * Receipts: [receipts.parquet](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/receipts.parquet) and [receipts.csv.zip](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/receipts.csv.zip)
 * DC Bills: [dc-bills.parquet](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/dc-bills.parquet) and [dc-bills.csv.zip](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/dc-bills.csv.zip)
 
 See [DATA.md](DATA.md) for the schema and data dictionary.
 
+## Sources
+
+The source data is fetched from one of two BBMP portals:
+
+| Source | Datasets |
+|--------|----------|
+| `publicview` (default) | `bills` |
+| `ifms` | `payments`, `receipts`, `dc-bills` |
+
 ## Scripts
 
-* [`fetch.py`](fetch.py): Fetch monthly lists, and details of payments, receipts and DC bills
+* [`fetch.py`](fetch.py): Fetch monthly lists, and details of works bills, payments, receipts and DC bills
 * [`parse.py`](parse.py): Parse lists and details into the published Parquet and zipped CSV datasets
 
 ## Generate
@@ -52,6 +63,7 @@ As long as you:
 ## Credits
 
 - [IFMS Portal](https://account.bbmpgov.in/vsswb/)
+- [BBMP Works Bill Public View](https://account.bbmpgov.in/PublicView/?l=1)
 
 ## AI Declaration
 

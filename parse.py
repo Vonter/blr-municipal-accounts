@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parse raw JSON files from the IFMS Portal into Parquet and zipped CSV datasets."""
+"""Parse raw JSON files from the IFMS Portal and the Works Bill Portal into Parquet and zipped CSV."""
 
 import argparse
 import json
@@ -21,8 +21,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-RAW_DIR = Path("raw")
-DATA_DIR = Path("data")
 BATCH_SIZE = 1000
 PARSER_VERSION = {"payments": "2", "receipts": "1", "dc_bills": "1"}
 
@@ -276,6 +274,46 @@ def payment_list_rtgs(entry):
     return (clean_text(match.group(1)), match.group(2)) if match else (None, None)
 
 
+# A PublicView list row folds its ward, work order, and disbursements into the
+# markup of two cells instead of returning them as fields: jobcode carries
+# "Ward : ...", brdetails carries "Order : <number> / <date>" and a "Payment :"
+# tail of one or more "<number> / <date>" legs.
+_WARD_RE = re.compile(r"\bWard : ([^|]*)")
+_ORDER_RE = re.compile(r"\bOrder : ([^/|]*?) / (\d{2}-[A-Za-z]{3}-\d{4})")
+_LEG_RE = re.compile(r"([^\s/;|]+) / (\d{2}-[A-Za-z]{3}-\d{4})")
+
+
+def _flatten_markup(html):
+    """Flatten a cell's markup, leaving "|" wherever a tag separated content."""
+    text = re.sub(r"<[^>]+>", "|", str(html or "")).replace("&nbsp;", " ")
+    return re.sub(r"[^\S\n]+", " ", text)
+
+
+def _public_view_rtgs_legs(entry):
+    """Every (number, date) disbursement leg the row reports, oldest first."""
+    brdetails = _flatten_markup((entry or {}).get("brdetails"))
+    _, marker, payment = brdetails.partition("Payment :")
+    return _LEG_RE.findall(payment) if marker else []
+
+
+def _public_view_markup_fields(entry):
+    """Recover the fields a PublicView row publishes only inside its markup."""
+    entry = entry or {}
+    ward = _WARD_RE.search(_flatten_markup(entry.get("jobcode")))
+    order = _ORDER_RE.search(_flatten_markup(entry.get("brdetails")))
+    legs = _public_view_rtgs_legs(entry)
+
+    fields = {
+        "ward": ward.group(1).strip() or None if ward else None,
+        # Shaped like the IFMS "job" and "wodetails" cells the parser reads.
+        "job": f"{entry.get('wcname', '')}<br/>{entry.get('nameofwork', '')}",
+        "wodetails": f"WO-{order.group(1)}/{order.group(2)}" if order else None,
+    }
+    if legs:
+        fields["rtgs_number"], fields["rtgs_date"] = legs[0]
+    return fields
+
+
 def extract_path_info(file_path):
     year = month = None
     for part in file_path.parts:
@@ -485,14 +523,65 @@ def parse_dc_bill_detail(json_path, list_lookup, ward_lookup, source_version):
     return _finish_detail(record, json_path, "dc_bill_id", source_version)
 
 
+def parse_public_view_detail(json_path, list_lookup, ward_lookup, source_version):
+    """Parse one PublicView work bill from its detail endpoints and list row."""
+    data = _load_detail(json_path)
+    if data is None:
+        return None
+
+    record = _start_detail(json_path, list_lookup, ward_lookup)
+    details = data.get("details") if isinstance(data.get("details"), dict) else {}
+    record.update(rename_fields(flatten_dict(details)))
+
+    approvals = _merge_list(
+        record, data.get("approval_levels", []), "approval",
+        "approval_levels_count", expand=True,
+    )
+    files = _merge_list(record, data.get("files", []), "file", "file_count")
+
+    # Preserve curated values lost to generic field-name collisions.
+    record["current_level_name"] = clean_text(details.get("currentlevelname"))
+    if approvals and isinstance(approvals[-1], dict):
+        last = approvals[-1]
+        record["approval_id"] = clean_text(last.get("id"))
+        record["approval_system_type"] = clean_text(last.get("systemtype"))
+        record["approval_remarks"] = clean_text(last.get("remarks"))
+    record["files"] = files_to_json(files)
+
+    # Ward, work order, and RTGS live only in the list row's markup.
+    record.update(_public_view_markup_fields((list_lookup or {}).get(json_path.stem, {})))
+
+    return _finish_detail(record, json_path, "work_bill_id", source_version)
+
+
+def _ifms_payment_list_fields(entry):
+    number, date = payment_list_rtgs(entry)
+    return {"rtgs_number": number, "rtgs_date": date}
+
+
+def _ifms_rtgs_legs(entry):
+    """An IFMS list row reports at most the one disbursement it was listed for."""
+    number, date = payment_list_rtgs(entry)
+    return [(number, date)] if date else []
+
+
+def _public_view_list_fields(entry):
+    """Curated fields a PublicView list row carries even without a detail file."""
+    return {
+        **_public_view_markup_fields(entry),
+        "work_description": clean_text(entry.get("nameofwork")),
+        "gross": clean_text(entry.get("amount")),
+    }
+
+
 def parse_list_entry(entry, year, month, list_file, cfg, source_version):
     """Parse a monthly list row for an entry that has no detail file yet."""
     if not isinstance(entry, dict):
         return None
     record = rename_fields(flatten_dict(entry))
     record[cfg["row_key"]] = str(entry.get("id") or entry.get(cfg["list_id_key"], ""))
-    if cfg["row_key"] == "work_bill_id":
-        record["rtgs_number"], record["rtgs_date"] = payment_list_rtgs(entry)
+    if list_fields := cfg.get("list_fields"):
+        record.update(list_fields(entry))
     record.update(
         year=year, month=month, source_file=str(list_file),
         source_type="list_file", source_version=source_version,
@@ -500,27 +589,71 @@ def parse_list_entry(entry, year, month, list_file, cfg, source_version):
     return pl.DataFrame([record])
 
 
-PARSE_CONFIG = {
-    "payments": {
-        "parser": parse_payment_detail, "wards": True,
-        "list_id_key": "id", "row_key": "work_bill_id",
+# --- Sources ----------------------------------------------------------------
+
+# Each source names its own raw and published namespaces, the data types it
+# covers, and how a monthly list reports RTGS disbursements.
+
+SOURCES = {
+    "ifms": {
+        "raw_dir": Path("raw"),
+        "data_dir": Path("data"),
+        "rtgs_legs": _ifms_rtgs_legs,
+        # IFMS lists a bill under the month of each disbursement it carries.
+        "rtgs_sets_period": True,
+        "parse_config": {
+            "payments": {
+                "parser": parse_payment_detail, "wards": True,
+                "list_id_key": "id", "row_key": "work_bill_id",
+                "list_fields": _ifms_payment_list_fields,
+            },
+            "receipts": {
+                "parser": parse_receipt_detail, "wards": True,
+                "list_id_key": "receiptmainid", "row_key": "receipt_id",
+            },
+            "dc_bills": {
+                "parser": parse_dc_bill_detail, "wards": False,
+                "list_id_key": "dcbillmainid", "row_key": "dc_bill_id",
+            },
+        },
     },
-    "receipts": {
-        "parser": parse_receipt_detail, "wards": True,
-        "list_id_key": "receiptmainid", "row_key": "receipt_id",
-    },
-    "dc_bills": {
-        "parser": parse_dc_bill_detail, "wards": False,
-        "list_id_key": "dcbillmainid", "row_key": "dc_bill_id",
+    "publicview": {
+        "raw_dir": Path("raw") / "publicview",
+        "data_dir": Path("data"),
+        "rtgs_legs": _public_view_rtgs_legs,
+        # PublicView groups months by bill-register date, so a later RTGS leg
+        # must not move a row out of the month it was registered in.
+        "rtgs_sets_period": False,
+        "parse_config": {
+            "payments": {
+                "parser": parse_public_view_detail, "wards": False,
+                "list_id_key": "wbid", "row_key": "work_bill_id",
+                "list_fields": _public_view_list_fields,
+                "slug": "bills", "curated": "bills",
+            },
+        },
     },
 }
+DEFAULT_SOURCE = "publicview"
+
+
+def use_source(name):
+    """Point the module at one source's paths and data types."""
+    global SOURCE, RAW_DIR, DATA_DIR, PARSE_CONFIG
+    SOURCE = SOURCES[name]
+    RAW_DIR = SOURCE["raw_dir"]
+    DATA_DIR = SOURCE["data_dir"]
+    PARSE_CONFIG = SOURCE["parse_config"]
+
+
+use_source(DEFAULT_SOURCE)
 
 
 # --- Raw file discovery and lookups -----------------------------------------
 
 LIST_ID_KEYS = (
     "id", "receiptmainid", "receiptMainID", "dcbillmainid",
-    "dcBillMainID", "workbillid", "workBillID",
+    "dcBillMainID", "workbillid", "workBillID", "wbid",
 )
 
 
@@ -685,8 +818,9 @@ def _listed_rtgs_legs(list_months):
     for list_file in list_months.values():
         for entry in read_list_entries(list_file):
             entry_id = _list_entry_id(entry)
-            number, date = payment_list_rtgs(entry)
-            if entry_id and date:
+            if not entry_id:
+                continue
+            for number, date in SOURCE["rtgs_legs"](entry):
                 iso = datetime.strptime(date, "%d-%b-%Y").strftime("%Y-%m-%d")
                 legs.setdefault(str(entry_id), set()).add((iso, number))
     return legs
@@ -744,12 +878,15 @@ def apply_rtgs_legs(df, data_type, list_months):
             | pl.col("_legs").ne_missing(pl.col(RTGS_LEGS_COL))
         )
     ).height
+    period = [
+        pl.coalesce(pl.col("_date").dt.year(), "year").cast(df["year"].dtype).alias("year"),
+        pl.coalesce(pl.col("_date").dt.month(), "month").cast(df["month"].dtype).alias("month"),
+    ] if SOURCE["rtgs_sets_period"] else []
     updated = joined.with_columns(
         pl.coalesce("_legs", RTGS_LEGS_COL).alias(RTGS_LEGS_COL),
         pl.coalesce("_number", "rtgs_number").alias("rtgs_number"),
         pl.coalesce("_date", "rtgs_date").alias("rtgs_date"),
-        pl.coalesce(pl.col("_date").dt.year(), "year").cast(df["year"].dtype).alias("year"),
-        pl.coalesce(pl.col("_date").dt.month(), "month").cast(df["month"].dtype).alias("month"),
+        *period,
     ).drop("_legs", "_number", "_date")
     repeat = sum(1 for bill in legs.values() if len(bill) > 1)
     logger.info(f"RTGS legs: {repeat} bills disbursed more than once, {changed} rows updated")
@@ -974,6 +1111,22 @@ CURATED_SCHEMAS = {
     ],
 }
 
+# PublicView serves no release breakdown, no bank UTRs, and no common bill
+# register, so the payments columns fed by those are dropped rather than
+# published empty.
+PUBLIC_VIEW_ABSENT = frozenset({
+    "release_percentage", "release_gross_amount", "release_net_amount",
+    "contractor_utr", "deduction_utr", "common_br_number", "common_br_date",
+})
+CURATED_SCHEMAS["bills"] = [
+    entry for entry in CURATED_SCHEMAS["payments"] if entry[1] not in PUBLIC_VIEW_ABSENT
+]
+
+
+def curated_schema(data_type):
+    """The published columns, which a source may narrow to what it can fill."""
+    return CURATED_SCHEMAS[PARSE_CONFIG[data_type].get("curated") or data_type]
+
 # Receipts use reporting month because some source dates are corrupt.
 CURATED_SORT_COLS = {
     "payments": ["rtgs_date"],
@@ -1115,7 +1268,7 @@ def build_curated(df, data_type):
 
     curated = work.select([
         pl.col(src).alias(out)
-        for src, out in CURATED_SCHEMAS[data_type] if src in work.columns
+        for src, out in curated_schema(data_type) if src in work.columns
     ])
 
     blankable = [c for c in _PAYMENT_EMPTY_TO_NULL if c in curated.columns]
@@ -1143,9 +1296,14 @@ def build_curated(df, data_type):
 # --- Output -----------------------------------------------------------------
 
 
+def dataset_slug(data_type):
+    """The published file stem, which a source may rename to avoid a clash."""
+    return PARSE_CONFIG[data_type].get("slug") or data_type.replace("_", "-")
+
+
 def dataset_paths(data_type):
     """The internal full dataset, plus the published Parquet and zipped CSV."""
-    slug = data_type.replace("_", "-")
+    slug = dataset_slug(data_type)
     return (
         DATA_DIR / "full" / f"{slug}.parquet",
         DATA_DIR / f"{slug}.parquet",
@@ -1390,13 +1548,7 @@ def process_data_type(data_type, ward_names, reparse=False):
 
 
 def _types(value):
-    types = [item.strip() for item in value.split(",") if item.strip()]
-    unknown = sorted(set(types) - PARSE_CONFIG.keys())
-    if unknown or not types:
-        raise argparse.ArgumentTypeError(
-            f"expected a comma-separated subset of {','.join(PARSE_CONFIG)}"
-        )
-    return types
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 def main(argv=None):
@@ -1404,12 +1556,21 @@ def main(argv=None):
         description="Build BBMP Parquet and zipped CSV datasets from raw JSON",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--types", type=_types, default=list(PARSE_CONFIG),
-                        help="Comma-separated data types to parse")
+    parser.add_argument("--source", choices=sorted(SOURCES), default=DEFAULT_SOURCE,
+                        help="Which fetched source to parse")
+    parser.add_argument("--types", type=_types, default=None,
+                        help="Comma-separated data types (default: every type of the source)")
     parser.add_argument("--reparse", action="store_true",
                         help="Rebuild each dataset from all raw files, ignoring the "
                              "existing Parquet")
     args = parser.parse_args(argv)
+    use_source(args.source)
+    args.types = args.types or list(PARSE_CONFIG)
+    if unknown := sorted(set(args.types) - set(PARSE_CONFIG)):
+        parser.error(
+            f"source {args.source} does not publish: {','.join(unknown)} "
+            f"(available: {','.join(PARSE_CONFIG)})"
+        )
 
     if not RAW_DIR.exists():
         parser.error(f"raw directory does not exist: {RAW_DIR}")

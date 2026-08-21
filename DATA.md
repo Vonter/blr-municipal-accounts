@@ -1,9 +1,18 @@
 # blr-municipal-accounts
 
-The source data is fetched from the [IFMS Portal](https://account.bbmpgov.in/vsswb/).
+The source data is fetched from two BBMP portals:
 
-Each dataset is published as a Parquet file and an equivalent zipped CSV. The two
-formats carry identical rows and columns.
+| Source | Endpoint | Datasets |
+|--------|----------|----------|
+| `publicview` | [Works Bill Public View](https://account.bbmpgov.in/PublicView/?l=1) | bills |
+| `ifms` | [IFMS Portal](https://account.bbmpgov.in/vsswb/) | payments, receipts, DC bills |
+
+The `ifms` endpoints no longer return data. Only `publicview` is used by default.
+It has details on works bills, published as the `bills` dataset that contains
+similar columns to the `payments` dataset from `ifms`.
+
+Each dataset is published as a Parquet file and an equivalent zipped CSV.
+The two formats carry identical rows and columns.
 
 Amounts are in Indian Rupees. Dates are calendar dates (`YYYY-MM-DD`); the
 `approval_date` fields also carry a time component. Rows are ordered
@@ -14,7 +23,8 @@ They are kept alongside `date` because they both can vary. For
 payments and receipts `date` always falls inside the reporting period. For DC
 bills it is the bill date, which precedes the period, the period follows the RTGS
 disbursement, for about two thirds of rows. Use `year`/`month` for period
-filtering, and `date` for the event the row records.
+filtering, and `date` for the event the row records. In `bills` the period
+is the bill-register month instead.
 
 ## Wards
 
@@ -35,6 +45,65 @@ that are not geographic wards (e.g. `0 Common`, `301 Mayor`, and the Chief
 Engineer wings numbered 300+). DC bills carry no ward.
 
 ## Data Dictionary
+
+### [bills.parquet](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/bills.parquet) / [bills.csv.zip](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/bills.csv.zip)
+
+Each row is a work bill as published on the
+[Works Bill Public View](https://account.bbmpgov.in/PublicView/?l=1).
+
+PublicView lists a bill under the month its Detailed Bill Register (BR) entry was
+raised. `year`/`month` therefore track the BR date, which `dbr_date` also
+records. `date` is still the RTGS disbursement date.
+
+The columns mirror the `payments` dataset, minus the ones PublicView does not
+serve: the release breakdown (`release_percentage`, `release_gross_amount`,
+`release_net_amount`), the bank UTRs (`contractor_utr`, `deduction_utr`), and the
+common bill register (`common_br_number`, `common_br_date`). These are dropped
+rather than published empty.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| date | date | Payment date (RTGS disbursement date) |
+| ward_number | int32 | Ward number (see [Wards](#wards)) |
+| ward_name | string | Ward name |
+| ward_scheme | string | Ward delimitation scheme (`198`/`243`/`225`/`special`) |
+| work_bill_id | string | Work bill identifier |
+| job_number | string | Work order / job number |
+| work_description | string | Description of the work billed |
+| work_order_title | string | Parent work-order title; populated only when it differs from `work_description` |
+| work_order_number | string | Work order number |
+| work_order_date | date | Work order date |
+| bill_type | string | Bill instalment (e.g. First and Final, Second and Final) |
+| category | string | Fund / scheme category |
+| budget_head | string | Budget head the bill is drawn against |
+| work_type | string | Work-order document stage (Estimates, AS, TS, DPR, Agreement, …) |
+| contractor_name | string | Name of the contractor |
+| contractor_mobile | string | Contractor mobile number |
+| contractor_email | string | Contractor email address |
+| ddo_name | string | Drawing and Disbursing Officer name |
+| approver_name | string | Name of the final approver |
+| gross_amount | float | Gross bill amount |
+| net_amount | float | Net amount paid after deductions |
+| deduction_amount | float | Total deductions |
+| sbr_number | string | Sub Bill Register number |
+| sbr_date | date | Sub Bill Register date |
+| dbr_number | string | Detailed Bill Register number |
+| dbr_date | date | Detailed Bill Register date |
+| cbr_number | string | Consolidated Bill Register number |
+| cbr_date | date | Consolidated Bill Register date |
+| rtgs_number | string | RTGS transaction number |
+| rtgs_date | date | RTGS transaction date |
+| rtgs_legs | string | JSON array of every RTGS leg (`number`, `date`), oldest first; populated only when the bill was disbursed more than once |
+| current_level | int64 | Current workflow level |
+| current_level_name | string | Name of the current workflow level |
+| tvcc_required | int64 | Whether TVCC clearance is required |
+| approval_date | datetime | Final approval timestamp |
+| approval_id | int64 | Final approval identifier |
+| approval_system_type | string | System type recorded against the final approval |
+| approval_remarks | string | Final approval remarks |
+| files | string | JSON array of attached files (`name`, `type`, `remarks`) |
+| year | int32 | Reporting year |
+| month | int32 | Reporting month |
 
 ### [payments.parquet](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/payments.parquet) / [payments.csv.zip](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/payments.csv.zip)
 
@@ -178,15 +247,18 @@ deduction breakdown.
 Various options are available when running `fetch.py`:
 
 ```sh
-# Refresh all periods, fetch changed details, and update the datasets
+# Rebuild the bills dataset from the Public View portal
 uv run fetch.py --parse
+
+# Rebuilt the datasets from the IFMS portal
+uv run fetch.py --source ifms --parse
 
 # Limit a routine run to recent months
 uv run fetch.py --recent 3 --parse
 
 # Fetch specific periods or data types
 uv run fetch.py --period 2024,2025-01
-uv run fetch.py --types payments,receipts --parse
+uv run fetch.py --source ifms --types payments,receipts --parse
 
 # Repair missing or partial details using lists already on disk
 uv run fetch.py --skip lists
@@ -203,6 +275,9 @@ uv run parse.py
 
 # Rebuild from all available raw JSON
 uv run parse.py --reparse
+
+# Parse the raw files of a specific source
+uv run parse.py --source ifms
 ```
 
 Incremental parsing detects changed raw files, replaces existing rows by their stable
