@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Parse raw JSON files from the IFMS Portal and the Works Bill Portal into Parquet and zipped CSV."""
+"""Normalize portal response batches to the published schemas and export formats."""
 
 import argparse
+import base64
+import hashlib
 import json
 import logging
 import re
-import shutil
 import tempfile
+import zlib
 import zipfile
 from datetime import datetime
 from functools import lru_cache
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import quote
 
 import polars as pl
-from tqdm import tqdm
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s",
@@ -22,10 +25,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 1000
-PARSER_VERSION = {"payments": "2", "receipts": "1", "dc_bills": "1"}
+PARSER_VERSION = {"payments": "7", "receipts": "6", "dc_bills": "7"}
 
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
-_MONTH_RE = re.compile(r"^(\d{1,2})_")
 ZERO_AMOUNTS = ("0.00", "0", "0.0")
 
 
@@ -177,12 +179,31 @@ def flatten_dict(obj, prefix=""):
 # --- Value helpers ----------------------------------------------------------
 
 
+class _TextContent(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"br", "p", "div"}:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in {"br", "p", "div"}:
+            self.parts.append(" ")
+
+
 def clean_text(value):
-    """Collapse portal line breaks and whitespace."""
+    """Extract display text without retaining links or HTML markup."""
     if value is None:
         return None
-    text = str(value).replace("<br/>", " ").replace("\r", " ").replace("\n", " ")
-    return re.sub(r"\s+", " ", text).strip() or None
+    parser = _TextContent()
+    parser.feed(str(value))
+    parser.close()
+    return re.sub(r"\s+", " ", "".join(parser.parts)).strip() or None
 
 
 def json_or_none(obj):
@@ -206,11 +227,46 @@ def _first_dict(value):
     return value[0] if isinstance(value, list) and value and isinstance(value[0], dict) else {}
 
 
+def attachment_url(item):
+    """Resolve an attachment locator, preserving exact source URL overrides."""
+    if item.get("url"):
+        return item["url"]
+    if "name" not in item or "storage_suffix" not in item:
+        return None
+    return ("https://accounts.bbmp.gov.in/vssIFMS/Files"
+            + quote(str(item["storage_suffix"] or ""), safe="/")
+            + "/" + quote(str(item["name"]), safe=""))
+
+
+def compact_files(value):
+    """Avoid repeating URLs already encoded by attachment names and paths."""
+    if value is None:
+        return None
+    items = json.loads(value)
+    for item in items:
+        if "url" in item and "name" in item and "storage_suffix" in item:
+            derived = attachment_url({k: v for k, v in item.items() if k != "url"})
+            if item["url"] == derived:
+                del item["url"]
+    return json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+
+
 def files_to_json(files):
-    fields = {"name": "rFileName", "type": "rFileType", "remarks": "rRemarks"}
-    return json_or_none([
-        obj for entry in _dicts(files) if (obj := _clean_object(entry, fields))
-    ])
+    fields = {"name": "rFileName", "type": "rFileType", "remarks": "rRemarks",
+              "storage_suffix": "raddl", "work_bill_reference": "rworksbillid"}
+    result = []
+    for entry in _dicts(files):
+        obj = _clean_object(entry, fields)
+        if entry.get("rFileName"):
+            suffix = entry.get("raddl") if "raddl" in entry else entry.get("rAddl")
+            suffix = suffix or ""
+            obj["storage_suffix"] = str(suffix)
+            if entry.get("rID") is not None:
+                obj["attachment_id"] = str(entry["rID"])
+            obj["url"] = "https://accounts.bbmp.gov.in/vssIFMS/Files" + quote(str(suffix), safe="/") + "/" + quote(str(entry["rFileName"]), safe="")
+        if obj:
+            result.append(obj)
+    return compact_files(json_or_none(result))
 
 
 def approvals_to_json(levels):
@@ -274,6 +330,27 @@ def payment_list_rtgs(entry):
     return (clean_text(match.group(1)), match.group(2)) if match else (None, None)
 
 
+def dc_rtgs_fields(value):
+    """Decode a DC report cell, keeping transaction numbers as strings."""
+    text = clean_text(value)
+    if not text:
+        return {}
+    match = re.fullmatch(r"(.*?)\s*(\d{2}-[A-Za-z]{3}-\d{4})\s*/\s*([\w-]+)", text)
+    if match:
+        return {"rtgs_sub_name": match[1].strip() or None,
+                "rtgs_date": match[2], "rtgs_number": match[3]}
+    if "<" in str(value) or not re.fullmatch(r"[\w-]+", text):
+        raise ValueError(f"Unrecognized DC RTGS cell: {value!r}")
+    return {"rtgs_number": text}
+
+
+def normalize_dc_rtgs(frame):
+    """Repair retained report markup without changing dates or other fields."""
+    return frame.with_columns(pl.col("rtgs_number").map_elements(
+        lambda value: dc_rtgs_fields(value).get("rtgs_number"),
+        return_dtype=pl.String).alias("rtgs_number"))
+
+
 # A PublicView list row folds its ward, work order, and disbursements into the
 # markup of two cells instead of returning them as fields: jobcode carries
 # "Ward : ...", brdetails carries "Order : <number> / <date>" and a "Payment :"
@@ -314,18 +391,6 @@ def _public_view_markup_fields(entry):
     return fields
 
 
-def extract_path_info(file_path):
-    year = month = None
-    for part in file_path.parts:
-        if part.isdigit() and len(part) == 4:
-            year = int(part)
-        elif part.isdigit() and len(part) <= 2:
-            month = int(part)
-        elif (m := _MONTH_RE.match(part)) and 1 <= int(m.group(1)) <= 12:
-            month = int(m.group(1))
-    return year, month
-
-
 def denull_columns(df):
     """Cast all-null columns to Utf8 so batch concat never mixes Null with String."""
     null_cols = [c for c, t in df.schema.items() if t == pl.Null]
@@ -335,68 +400,71 @@ def denull_columns(df):
 # --- Detail parsers ---------------------------------------------------------
 
 
-def _load_detail(json_path):
-    try:
-        data = json.loads(json_path.read_text(encoding="utf-8"))
-        return data if data and isinstance(data, dict) else None
-    except Exception as e:
-        logger.error(f"Error loading {json_path}: {e}")
-        return None
-
-
-def _merge_list(record, value, prefix, count_key, expand=False):
-    """Merge the first item and optionally every item from a list section."""
+def _merge_list(record, value, prefix, count_key):
+    """Merge the first section item; keep approval scalars and trail together."""
     if not isinstance(value, list):
         return []
     record[count_key] = len(value)
     if value and isinstance(value[0], dict):
         record.update(rename_fields(flatten_dict(value[0]), prefix))
-    if expand:
-        for index, item in enumerate(value):
-            if isinstance(item, dict):
-                record.update(rename_fields(flatten_dict(item), f"{prefix}_{index}"))
+    if prefix == "approval":
+        record.update(approval_fields(value))
+        record["approvals"] = approvals_to_json(value)
     return value
 
 
-def _start_detail(json_path, list_lookup, ward_lookup):
-    """Seed a detail record with its monthly list row and ward, if known."""
-    record = {
-        f"list_{key}": value
-        for key, value in (list_lookup or {}).get(json_path.stem, {}).items()
-    }
-    ward = (ward_lookup or {}).get(json_path.stem)
-    if ward is not None:
-        record["ward"] = ward
-    return record
+def approval_fields(levels):
+    """All scalar approval fields refer to the latest dated returned entry."""
+    rows = [row for row in levels or [] if isinstance(row, dict)]
+
+    def timestamp(row):
+        date = re.sub(r"<br\s*/?>\s*", " ", str(row.get("date") or ""))
+        try:
+            return datetime.strptime(date, "%d-%b-%Y %H:%M:%S")
+        except ValueError:
+            return datetime.min
+
+    last = dict(max(rows, key=timestamp, default={}))
+    last["name"] = last.get("firstname") or last.get("name")
+    last["systemtype"] = last.get("systemtype") or last.get("system_type")
+    return {f"approval_{out}": clean_text(last.get(src)) for src, out in (
+        ("name", "name"), ("date", "date"), ("id", "id"),
+        ("systemtype", "system_type"), ("remarks", "remarks"))}
 
 
-def _finish_detail(record, json_path, id_label, source_version):
-    year, month = extract_path_info(json_path)
-    record.update({
-        id_label: json_path.stem,
-        "year": year,
-        "month": month,
-        "source_file": str(json_path),
-        "source_version": source_version,
-    })
-    return pl.DataFrame([record])
+def _start_detail(capture):
+    """Seed normalized fields from the explicit list entry and ward."""
+    fields = {f"list_{key}": value for key, value in capture["entry"].items()}
+    if capture.get("ward") is not None:
+        fields["ward"] = capture["ward"]
+    return fields
 
 
-def parse_payment_detail(json_path, list_lookup, ward_lookup, source_version):
-    data = _load_detail(json_path)
-    if data is None:
-        return None
+def _finish_detail(fields, capture, id_label):
+    fields.update({id_label: capture["id"], "year": capture["year"], "month": capture["month"]})
+    return fields
 
-    record = _start_detail(json_path, list_lookup, ward_lookup)
+
+def parse_payment_detail(capture):
+    data = capture["sections"]
+
+    record = _start_detail(capture)
     details = data.get("details") if isinstance(data.get("details"), dict) else {}
     record.update(rename_fields(flatten_dict(details)))
 
-    type_combo = _first_dict(data.get("type_combo"))
+    # The job lookup contains multiple bills; select this bill, not its first sibling.
+    combo = data.get("type_combo") or []
+    type_combo = next((row for row in combo if str(row.get("wbid")) == capture["id"]), {})
+    deductions = data.get("deductions") if isinstance(data.get("deductions"), dict) else {}
+    record.update({f"deduction_detail_{key}": value
+                   for key, value in rename_fields(flatten_dict(deductions)).items()})
+    record["deductions_raw"] = json_or_none(deductions)
+    record["other_deductions"] = captioned_amounts_to_json(deductions)
     record.update(rename_fields(flatten_dict(type_combo)))
 
-    approvals = _merge_list(
+    _merge_list(
         record, data.get("approval_levels", []), "approval",
-        "approval_levels_count", expand=True,
+        "approval_levels_count",
     )
     files = _merge_list(record, data.get("files", []), "file", "file_count")
 
@@ -405,14 +473,9 @@ def parse_payment_detail(json_path, list_lookup, ward_lookup, source_version):
     if type_combo:
         record["work_order_details"] = clean_text(type_combo.get("wodetails"))
         record["job"] = clean_text(type_combo.get("job"))
-    if approvals and isinstance(approvals[-1], dict):
-        last = approvals[-1]
-        record["approval_id"] = clean_text(last.get("id"))
-        record["approval_system_type"] = clean_text(last.get("systemtype"))
-        record["approval_remarks"] = clean_text(last.get("remarks"))
     record["files"] = files_to_json(files)
 
-    list_entry = (list_lookup or {}).get(json_path.stem, {})
+    list_entry = capture["entry"]
     list_rtgs_number, list_rtgs_date = payment_list_rtgs(list_entry)
     if list_rtgs_date:
         record["detail_rtgs_number"] = record.get("rtgs_number")
@@ -420,15 +483,13 @@ def parse_payment_detail(json_path, list_lookup, ward_lookup, source_version):
         record["rtgs_number"] = list_rtgs_number
         record["rtgs_date"] = list_rtgs_date
 
-    return _finish_detail(record, json_path, "work_bill_id", source_version)
+    return _finish_detail(record, capture, "work_bill_id")
 
 
-def parse_receipt_detail(json_path, list_lookup, ward_lookup, source_version):
-    data = _load_detail(json_path)
-    if data is None:
-        return None
+def parse_receipt_detail(capture):
+    data = capture["sections"]
 
-    record = _start_detail(json_path, list_lookup, ward_lookup)
+    record = _start_detail(capture)
     prefixes = {"fill_data_1": "", "fill_data_2": "receipt_item", "fill_data_3": "receipt_additional"}
     for section_key, prefix in prefixes.items():
         section = data.get(section_key, [])
@@ -440,6 +501,9 @@ def parse_receipt_detail(json_path, list_lookup, ward_lookup, source_version):
             if isinstance(section[0], dict):
                 record.update(rename_fields(flatten_dict(section[0]), prefix))
 
+    for section,count in [("fill_data_2","receipt_items_count"),("fill_data_3","receipt_additionals_count")]:
+        if section in data and isinstance(data[section],list):
+            record[count]=len(data[section])
     # Preserve fields that collide across the three generic sections.
     header = _first_dict(data.get("fill_data_1"))
     items = data.get("fill_data_2") if isinstance(data.get("fill_data_2"), list) else []
@@ -450,6 +514,17 @@ def parse_receipt_detail(json_path, list_lookup, ward_lookup, source_version):
     record["account_head"] = clean_text(first_item.get("name"))
     record["audit_recovery"] = clean_text(first_item.get("auditrecovery"))
     record["receipt_items"] = receipt_items_to_json(items)
+    record["receipt_instruments"] = json_or_none(data.get("fill_data_3"))
+    # The report/header carries the receipt total. Account-head and instrument
+    # amounts are components and must never overwrite that total.
+    listed=capture["entry"]
+    total=clean_text(listed.get("amount"))
+    if total is None:
+        total=clean_text(header.get("amount"))
+    if total is not None:
+        record["amount"]=total
+    else:
+        record.pop("amount",None)
 
     # Split instrument name and number/date blobs.
     instrument = clean_text(first_instrument.get("name")) or ""
@@ -468,26 +543,26 @@ def parse_receipt_detail(json_path, list_lookup, ward_lookup, source_version):
     if record.get("list_fdate") and not record.get("date"):
         record["date"] = record["list_fdate"]
 
-    return _finish_detail(record, json_path, "receipt_id", source_version)
+    return _finish_detail(record, capture, "receipt_id")
 
 
-def parse_dc_bill_detail(json_path, list_lookup, ward_lookup, source_version):
-    data = _load_detail(json_path)
-    if data is None:
-        return None
+def parse_dc_bill_detail(capture):
+    data = capture["sections"]
 
-    record = _start_detail(json_path, list_lookup, ward_lookup)
+    record = _start_detail(capture)
     fill_data = data.get("fill_data") if isinstance(data.get("fill_data"), dict) else {}
+    record["deductions_raw"] = json_or_none(data.get("deductions"))
     deductions = data.get("deductions") if isinstance(data.get("deductions"), dict) else {}
     record.update(rename_fields(flatten_dict(fill_data)))
     record.update(rename_fields(flatten_dict(deductions), "deduction"))
 
-    approvals = _merge_list(
+    _merge_list(
         record, data.get("approval_levels", []), "approval",
-        "approval_levels_count", expand=True,
+        "approval_levels_count",
     )
     files = _merge_list(record, data.get("files", []), "file", "file_count")
     _merge_list(record, data.get("photos", []), "photo", "photo_count")
+    record["photos"] = json_or_none(data.get("photos"))
 
     # Preserve curated values that later RTGS fields overwrite under generic
     # field-name normalization.
@@ -517,46 +592,40 @@ def parse_dc_bill_detail(json_path, list_lookup, ward_lookup, source_version):
         ),
         "other_deductions": captioned_amounts_to_json(deductions),
         "files": files_to_json(files),
-        "approvals": approvals_to_json(approvals),
     })
 
-    return _finish_detail(record, json_path, "dc_bill_id", source_version)
+    listed = dc_rtgs_fields(capture["entry"].get("rtgsdetails"))
+    detail = dc_rtgs_fields(fill_data.get("rtgsfnumber"))
+    record.update({
+        "rtgs_number": detail.get("rtgs_number") or listed.get("rtgs_number"),
+        "rtgs_date": clean_text(fill_data.get("rtgsfdate")) or listed.get("rtgs_date"),
+        "rtgs_sub_name": clean_text(fill_data.get("rtgssubname")) or listed.get("rtgs_sub_name"),
+    })
+    return _finish_detail(record, capture, "dc_bill_id")
 
 
-def parse_public_view_detail(json_path, list_lookup, ward_lookup, source_version):
+def parse_public_view_detail(capture):
     """Parse one PublicView work bill from its detail endpoints and list row."""
-    data = _load_detail(json_path)
-    if data is None:
-        return None
+    data = capture["sections"]
 
-    record = _start_detail(json_path, list_lookup, ward_lookup)
+    record = _start_detail(capture)
     details = data.get("details") if isinstance(data.get("details"), dict) else {}
     record.update(rename_fields(flatten_dict(details)))
 
-    approvals = _merge_list(
+    _merge_list(
         record, data.get("approval_levels", []), "approval",
-        "approval_levels_count", expand=True,
+        "approval_levels_count",
     )
     files = _merge_list(record, data.get("files", []), "file", "file_count")
 
     # Preserve curated values lost to generic field-name collisions.
     record["current_level_name"] = clean_text(details.get("currentlevelname"))
-    if approvals and isinstance(approvals[-1], dict):
-        last = approvals[-1]
-        record["approval_id"] = clean_text(last.get("id"))
-        record["approval_system_type"] = clean_text(last.get("systemtype"))
-        record["approval_remarks"] = clean_text(last.get("remarks"))
     record["files"] = files_to_json(files)
 
     # Ward, work order, and RTGS live only in the list row's markup.
-    record.update(_public_view_markup_fields((list_lookup or {}).get(json_path.stem, {})))
+    record.update(_public_view_markup_fields(capture["entry"]))
 
-    return _finish_detail(record, json_path, "work_bill_id", source_version)
-
-
-def _ifms_payment_list_fields(entry):
-    number, date = payment_list_rtgs(entry)
-    return {"rtgs_number": number, "rtgs_date": date}
+    return _finish_detail(record, capture, "work_bill_id")
 
 
 def _ifms_rtgs_legs(entry):
@@ -565,70 +634,39 @@ def _ifms_rtgs_legs(entry):
     return [(number, date)] if date else []
 
 
-def _public_view_list_fields(entry):
-    """Curated fields a PublicView list row carries even without a detail file."""
-    return {
-        **_public_view_markup_fields(entry),
-        "work_description": clean_text(entry.get("nameofwork")),
-        "gross": clean_text(entry.get("amount")),
-    }
-
-
-def parse_list_entry(entry, year, month, list_file, cfg, source_version):
-    """Parse a monthly list row for an entry that has no detail file yet."""
-    if not isinstance(entry, dict):
-        return None
-    record = rename_fields(flatten_dict(entry))
-    record[cfg["row_key"]] = str(entry.get("id") or entry.get(cfg["list_id_key"], ""))
-    if list_fields := cfg.get("list_fields"):
-        record.update(list_fields(entry))
-    record.update(
-        year=year, month=month, source_file=str(list_file),
-        source_type="list_file", source_version=source_version,
-    )
-    return pl.DataFrame([record])
-
-
 # --- Sources ----------------------------------------------------------------
 
-# Each source names its own raw and published namespaces, the data types it
-# covers, and how a monthly list reports RTGS disbursements.
+# Each source supplies its published schema and monthly RTGS semantics.
 
 SOURCES = {
     "ifms": {
-        "raw_dir": Path("raw"),
-        "data_dir": Path("data"),
         "rtgs_legs": _ifms_rtgs_legs,
         # IFMS lists a bill under the month of each disbursement it carries.
         "rtgs_sets_period": True,
         "parse_config": {
             "payments": {
-                "parser": parse_payment_detail, "wards": True,
-                "list_id_key": "id", "row_key": "work_bill_id",
-                "list_fields": _ifms_payment_list_fields,
+                "parser": parse_payment_detail,
+                "row_key": "work_bill_id",
             },
             "receipts": {
-                "parser": parse_receipt_detail, "wards": True,
-                "list_id_key": "receiptmainid", "row_key": "receipt_id",
+                "parser": parse_receipt_detail,
+                "row_key": "receipt_id",
             },
             "dc_bills": {
-                "parser": parse_dc_bill_detail, "wards": False,
-                "list_id_key": "dcbillmainid", "row_key": "dc_bill_id",
+                "parser": parse_dc_bill_detail,
+                "row_key": "dc_bill_id",
             },
         },
     },
     "publicview": {
-        "raw_dir": Path("raw") / "publicview",
-        "data_dir": Path("data"),
         "rtgs_legs": _public_view_rtgs_legs,
         # PublicView groups months by bill-register date, so a later RTGS leg
         # must not move a row out of the month it was registered in.
         "rtgs_sets_period": False,
         "parse_config": {
             "payments": {
-                "parser": parse_public_view_detail, "wards": False,
-                "list_id_key": "wbid", "row_key": "work_bill_id",
-                "list_fields": _public_view_list_fields,
+                "parser": parse_public_view_detail,
+                "row_key": "work_bill_id",
                 "slug": "bills", "curated": "bills",
             },
         },
@@ -639,121 +677,12 @@ DEFAULT_SOURCE = "publicview"
 
 def use_source(name):
     """Point the module at one source's paths and data types."""
-    global SOURCE, RAW_DIR, DATA_DIR, PARSE_CONFIG
+    global SOURCE, PARSE_CONFIG
     SOURCE = SOURCES[name]
-    RAW_DIR = SOURCE["raw_dir"]
-    DATA_DIR = SOURCE["data_dir"]
     PARSE_CONFIG = SOURCE["parse_config"]
 
 
 use_source(DEFAULT_SOURCE)
-
-
-# --- Raw file discovery and lookups -----------------------------------------
-
-LIST_ID_KEYS = (
-    "id", "receiptmainid", "receiptMainID", "dcbillmainid",
-    "dcBillMainID", "workbillid", "workBillID", "wbid",
-)
-
-
-def _load_raw(path, expected=list):
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.warning(f"Failed to load {path}: {e}")
-        return None
-    return data if isinstance(data, expected) else None
-
-
-def _list_entry_id(entry):
-    return next((entry.get(key) for key in LIST_ID_KEYS if entry.get(key)), None)
-
-
-def read_list_entries(list_file):
-    """Read a monthly list file as raw entries; an ID can repeat within a month."""
-    return [entry for entry in (_load_raw(list_file) or []) if isinstance(entry, dict)]
-
-
-def list_path(data_type, year, month):
-    return RAW_DIR / data_type / str(year) / f"{month:02d}.json"
-
-
-def load_list_lookup(data_type, year, month):
-    """Map each portal ID in a monthly list to its row."""
-    return {
-        str(entry_id): entry
-        for entry in read_list_entries(list_path(data_type, year, month))
-        if (entry_id := _list_entry_id(entry))
-    }
-
-
-def load_ward_dropdown():
-    entries = _load_raw(RAW_DIR / "ward_dropdown.json") or []
-    return {
-        str(entry["rid"]): entry["rname"]
-        for entry in entries
-        if isinstance(entry, dict) and {"rid", "rname"}.issubset(entry)
-    }
-
-
-def load_ward_lookup(data_type, year, ward_names):
-    """Map each portal ID to the ward-wise lists it appears in."""
-    wards_dir = RAW_DIR / data_type / str(year) / "wards"
-    if not wards_dir.exists():
-        return {}
-    lookup = {}
-    for ward_file in wards_dir.glob("*.json"):
-        ward_name = (ward_names or {}).get(ward_file.stem, ward_file.stem)
-        for entry in _load_raw(ward_file) or []:
-            if isinstance(entry, dict) and (entry_id := str(entry.get("id") or "")):
-                lookup.setdefault(entry_id, set()).add(ward_name)
-    return {key: ",".join(sorted(names)) for key, names in lookup.items()}
-
-
-def find_detail_files(data_type):
-    base = RAW_DIR / data_type
-    return sorted(base.rglob("*_details/*.json")) if base.exists() else []
-
-
-def find_list_months(data_type):
-    months = {}
-    for year_dir in sorted((RAW_DIR / data_type).glob("[0-9][0-9][0-9][0-9]")):
-        for month_file in sorted(year_dir.glob("*.json")):
-            if month_file.stem.isdigit() and 1 <= int(month_file.stem) <= 12:
-                months[(int(year_dir.name), int(month_file.stem))] = month_file
-    return months
-
-
-def path_version(*paths):
-    """Return a compact version from the inputs that shape a parsed row."""
-    parts = []
-    for path in paths:
-        if path is None:
-            continue
-        path = Path(path)
-        if path.is_dir():
-            stats = [p.stat() for p in path.glob("*.json")]
-            parts.append(f"d:{max((s.st_mtime_ns for s in stats), default=0)}:{len(stats)}")
-        elif path.exists():
-            stat = path.stat()
-            parts.append(f"f:{stat.st_mtime_ns}:{stat.st_size}")
-        else:
-            parts.append("missing")
-    return "|".join(parts)
-
-
-def context_version(data_type, year, month, cfg):
-    """Version the parser plus every shared input a detail row depends on."""
-    wards = cfg["wards"]
-    inputs = path_version(
-        list_path(data_type, year, month),
-        RAW_DIR / data_type / str(year) / "wards" if wards else None,
-        RAW_DIR / "ward_dropdown.json" if wards else None,
-    )
-    return f"parser:{PARSER_VERSION[data_type]}|{inputs}"
 
 
 # --- Typing and dataset assembly --------------------------------------------
@@ -790,14 +719,20 @@ ISO_DATE_COLUMNS = {"sbr_date", "dbr_date", "cbr_date"}
 COLUMN_CASTS = [
     (FLOAT_COLUMNS, lambda c: c.str.replace_all(",", "").cast(pl.Float64, strict=False)),
     (INT_COLUMNS, lambda c: c.cast(pl.Int64, strict=False)),
-    (DATE_COLUMNS, lambda c: c.str.to_date("%d-%b-%Y", strict=False)),
-    (DATETIME_COLUMNS, lambda c: c.str.replace_all(r"<br/>\s*", " ")
-        .str.to_datetime("%d-%b-%Y %H:%M:%S", strict=False)),
-    (ISO_DATE_COLUMNS, lambda c: c.str.to_date("%Y-%m-%d", strict=False)),
+    (DATE_COLUMNS, lambda c: pl.coalesce(c.str.to_date("%d-%b-%Y", strict=False), c.str.to_date("%Y-%m-%d", strict=False)).replace(datetime(1900, 1, 1).date(), None)),
+    (DATETIME_COLUMNS, lambda c: pl.coalesce(
+        c.str.replace_all(r"<br/>\s*", " ").str.to_datetime("%d-%b-%Y %H:%M:%S", strict=False),
+        c.str.to_datetime("%Y-%m-%d %H:%M:%S%.f", strict=False))),
+    (ISO_DATE_COLUMNS, lambda c: c.str.to_date("%Y-%m-%d", strict=False).replace(datetime(1900, 1, 1).date(), None)),
 ]
 
 
 def cast_columns(df):
+    strings = [pl.when(pl.col(name).str.strip_chars() == "").then(None)
+               .otherwise(pl.col(name)).alias(name)
+               for name, dtype in df.schema.items() if dtype == pl.String]
+    if strings:
+        df = df.with_columns(strings)
     casts = [
         cast(pl.col(col).str.strip_chars()).alias(col)
         for col in df.columns
@@ -805,186 +740,6 @@ def cast_columns(df):
         and (cast := next((f for cols, f in COLUMN_CASTS if col in cols), None))
     ]
     return df.with_columns(casts) if casts else df
-
-
-SORT_DATE_COL = "sort_date"
-SORT_DATE_SOURCE = {"payments": "rtgs_date", "receipts": "list_fdate", "dc_bills": "date"}
-RTGS_LEGS_COL = "rtgs_legs"
-
-
-def _listed_rtgs_legs(list_months):
-    """Collect the RTGS legs the monthly payment lists report per work bill."""
-    legs = {}
-    for list_file in list_months.values():
-        for entry in read_list_entries(list_file):
-            entry_id = _list_entry_id(entry)
-            if not entry_id:
-                continue
-            for number, date in SOURCE["rtgs_legs"](entry):
-                iso = datetime.strptime(date, "%d-%b-%Y").strftime("%Y-%m-%d")
-                legs.setdefault(str(entry_id), set()).add((iso, number))
-    return legs
-
-
-def _stored_rtgs_legs(df):
-    """Recover legs already published, for bills whose lists are no longer on disk."""
-    if RTGS_LEGS_COL not in df.columns:
-        return {}
-    rows = df.select(["work_bill_id", RTGS_LEGS_COL]).filter(pl.col(RTGS_LEGS_COL).is_not_null())
-    return {
-        str(key): {(leg["date"], leg.get("number")) for leg in json.loads(value)}
-        for key, value in rows.iter_rows()
-    }
-
-
-def apply_rtgs_legs(df, data_type, list_months):
-    """Pin each payment to its first RTGS leg and record any further legs.
-
-    The portal lists a bill once per RTGS transaction it carries, while the bill
-    detail only ever reports the first. One row per bill would therefore drop the
-    later legs, so they are folded into a JSON column instead.
-    """
-    if data_type != "payments" or "work_bill_id" not in df.columns:
-        return df, 0
-    if RTGS_LEGS_COL not in df.columns:
-        df = df.with_columns(pl.lit(None, dtype=pl.String).alias(RTGS_LEGS_COL))
-
-    listed = _listed_rtgs_legs(list_months)
-    stored = _stored_rtgs_legs(df)
-    legs = {
-        key: sorted(listed.get(key, set()) | stored.get(key, set()))
-        for key in set(listed) | set(stored)
-    }
-    if not legs:
-        return df, 0
-
-    pinned = pl.DataFrame({
-        "work_bill_id": list(legs),
-        "_legs": [
-            json.dumps([{"number": number, "date": date} for date, number in bill])
-            if len(bill) > 1 else None
-            for bill in legs.values()
-        ],
-        "_number": [bill[0][1] for bill in legs.values()],
-        "_date": [bill[0][0] for bill in legs.values()],
-    }).with_columns(pl.col("_date").str.to_date("%Y-%m-%d"))
-
-    joined = df.join(pinned, on="work_bill_id", how="left")
-    changed = joined.filter(
-        pl.col("_date").is_not_null()
-        & (
-            pl.col("_number").ne_missing(pl.col("rtgs_number"))
-            | pl.col("_date").ne_missing(pl.col("rtgs_date"))
-            | pl.col("_legs").ne_missing(pl.col(RTGS_LEGS_COL))
-        )
-    ).height
-    period = [
-        pl.coalesce(pl.col("_date").dt.year(), "year").cast(df["year"].dtype).alias("year"),
-        pl.coalesce(pl.col("_date").dt.month(), "month").cast(df["month"].dtype).alias("month"),
-    ] if SOURCE["rtgs_sets_period"] else []
-    updated = joined.with_columns(
-        pl.coalesce("_legs", RTGS_LEGS_COL).alias(RTGS_LEGS_COL),
-        pl.coalesce("_number", "rtgs_number").alias("rtgs_number"),
-        pl.coalesce("_date", "rtgs_date").alias("rtgs_date"),
-        *period,
-    ).drop("_legs", "_number", "_date")
-    repeat = sum(1 for bill in legs.values() if len(bill) > 1)
-    logger.info(f"RTGS legs: {repeat} bills disbursed more than once, {changed} rows updated")
-    return updated, changed
-
-
-def finalize_dataset(df, data_type, list_months):
-    """Fold in cross-month list facts, then order the dataset for output."""
-    df, changed = apply_rtgs_legs(df, data_type, list_months)
-    source = SORT_DATE_SOURCE.get(data_type)
-    if source and source in df.columns:
-        df = df.with_columns(pl.col(source).alias(SORT_DATE_COL))
-    if SORT_DATE_COL in df.columns:
-        return df.sort(SORT_DATE_COL, descending=True, nulls_last=True), changed
-    if {"year", "month"}.issubset(df.columns):
-        return df.sort(["year", "month"], descending=True, nulls_last=True), changed
-    return df, changed
-
-
-def ensure_row_key(df, cfg):
-    row_key = cfg["row_key"]
-    if row_key == "work_bill_id" and "source_file" in df.columns:
-        derived = (
-            pl.when(pl.col("source_file").str.contains("_details"))
-            .then(pl.col("source_file").str.extract(r"/(\d+)\.json$", 1))
-            .otherwise(None)
-        )
-        value = pl.col(row_key) if row_key in df.columns else pl.lit(None, dtype=pl.String)
-        return df.with_columns(pl.coalesce([derived, value.cast(pl.String)]).alias(row_key))
-    return df
-
-
-def dedupe_dataset(df, cfg):
-    """Keep the newest detail row for each stable portal ID."""
-    df = ensure_row_key(df, cfg)
-    row_key = cfg["row_key"]
-    if row_key not in df.columns:
-        return df
-
-    keyed = df.filter(pl.col(row_key).is_not_null())
-    unkeyed = df.filter(pl.col(row_key).is_null())
-    sort_cols, descending = [], []
-    if "source_type" in keyed.columns:
-        keyed = keyed.with_columns(pl.col("source_type").is_null().alias("_detail"))
-        sort_cols.append("_detail")
-        descending.append(True)
-    if "source_version" in keyed.columns:
-        sort_cols.append("source_version")
-        descending.append(True)
-    if sort_cols:
-        keyed = keyed.sort(sort_cols, descending=descending, nulls_last=True)
-    keyed = keyed.unique(subset=[row_key], keep="first", maintain_order=True)
-    if "_detail" in keyed.columns:
-        keyed = keyed.drop("_detail")
-    return pl.concat([keyed, unkeyed], how="diagonal_relaxed")
-
-
-def merge_incremental(existing, new_df, cfg):
-    """Replace IDs present in new rows, append the remainder, and deduplicate."""
-    existing = ensure_row_key(existing, cfg)
-    new_df = ensure_row_key(new_df, cfg)
-    row_key = cfg["row_key"]
-    if row_key in existing.columns and row_key in new_df.columns:
-        replaced = new_df[row_key].drop_nulls().unique().to_list()
-        if replaced:
-            existing = existing.filter(~pl.col(row_key).is_in(replaced))
-    return dedupe_dataset(pl.concat([existing, new_df], how="diagonal_relaxed"), cfg)
-
-
-def build_source_versions(existing, cfg):
-    """Map parsed detail paths and list IDs to their source versions."""
-    detail_versions, list_versions = {}, {}
-    if existing is None:
-        return detail_versions, list_versions
-    if {"source_file", "source_version"}.issubset(existing.columns):
-        details = existing.filter(
-            pl.col("source_file").str.contains("_details")
-            & pl.col("source_version").is_not_null()
-        )
-        detail_versions = dict(details.select(["source_file", "source_version"]).iter_rows())
-    if {"source_type", "source_version", cfg["row_key"]}.issubset(existing.columns):
-        lists = existing.filter(pl.col("source_type") == "list_file")
-        list_versions = {
-            str(key): version
-            for key, version in lists.select([cfg["row_key"], "source_version"]).iter_rows()
-            if key is not None
-        }
-    return detail_versions, list_versions
-
-
-def existing_detail_keys(existing, row_key):
-    """IDs already covered by a parsed detail row."""
-    if existing is None or row_key not in existing.columns:
-        return set()
-    detail = (
-        pl.col("source_type").is_null() if "source_type" in existing.columns else pl.lit(True)
-    )
-    return {str(value) for value in existing.filter(detail)[row_key].drop_nulls().to_list()}
 
 
 # --- Curated datasets -------------------------------------------------------
@@ -1039,6 +794,9 @@ CURATED_SCHEMAS = {
         ("approval_system_type", "approval_system_type"),
         ("approval_remarks", "approval_remarks"),
         ("files", "files"),
+        ("deductions_raw", "deductions"),
+        ("other_deductions", "other_deductions"),
+        ("approvals", "approvals"),
         ("year", "year"),
         ("month", "month"),
     ],
@@ -1058,6 +816,7 @@ CURATED_SCHEMAS = {
         ("instrument_bank", "instrument_bank"),
         ("instrument_number", "instrument_number"),  # instrument no., split from fnumber
         ("instrument_date", "instrument_date"),      # instrument date, split from fnumber
+        ("receipt_instruments", "receipt_instruments"),
         ("receipt_items", "receipt_items"),          # all revenue heads as JSON
         ("year", "year"),
         ("month", "month"),
@@ -1104,6 +863,8 @@ CURATED_SCHEMAS = {
         ("saved", "saved"),
         ("certifications", "certifications"),
         ("bill_items", "bill_items"),
+        ("deductions_raw", "deductions"),
+
         ("files", "files"),
         ("approvals", "approvals"),
         ("year", "year"),
@@ -1118,8 +879,10 @@ PUBLIC_VIEW_ABSENT = frozenset({
     "release_percentage", "release_gross_amount", "release_net_amount",
     "contractor_utr", "deduction_utr", "common_br_number", "common_br_date",
 })
+# Keep the sparse deduction and approval JSON additions out of work-bill exports.
 CURATED_SCHEMAS["bills"] = [
-    entry for entry in CURATED_SCHEMAS["payments"] if entry[1] not in PUBLIC_VIEW_ABSENT
+    entry for entry in CURATED_SCHEMAS["payments"]
+    if entry[1] not in PUBLIC_VIEW_ABSENT | {"deductions", "other_deductions", "approvals"}
 ]
 
 
@@ -1134,7 +897,6 @@ CURATED_SORT_COLS = {
     "dc_bills": ["date"],
 }
 
-_DC_DATE_PAT = r"(\d{2}-[A-Za-z]{3}-\d{4})"
 _PAYMENT_EMPTY_TO_NULL = (
     "work_type", "work_order_title", "work_order_number", "contractor_utr", "deduction_utr"
 )
@@ -1144,49 +906,9 @@ def _column(df, name, dtype=pl.Utf8):
     return pl.col(name) if name in df.columns else pl.lit(None, dtype=dtype)
 
 
-def _reconstruct_dc_list_rows(work):
-    """Recover curated DC-bill fields from list-only rows."""
-    if "source_type" not in work.columns:
-        return work
-    is_list = pl.col("source_type") == "list_file"
-
-    def col(name, dtype=pl.Utf8):
-        return _column(work, name, dtype)
-
-    type_col, rtgs_blob = col("type"), col("rtgs_number")
-    return work.with_columns([
-        pl.when(is_list)
-        .then(type_col.str.extract(_DC_DATE_PAT, 1).str.to_date("%d-%b-%Y", strict=False))
-        .otherwise(col("date", pl.Date)).alias("date"),
-        pl.when(is_list).then(type_col.str.extract(r"/\s*([0-9A-Za-z\-]+)\s*$", 1))
-        .otherwise(col("bill_number")).alias("bill_number"),
-        pl.when(is_list).then(rtgs_blob.str.extract(r"^\s*([^<]+?)\s*</br>", 1).str.strip_chars())
-        .otherwise(col("rtgs_sub_name")).alias("rtgs_sub_name"),
-        pl.when(is_list)
-        .then(rtgs_blob.str.extract(_DC_DATE_PAT, 1).str.to_date("%d-%b-%Y", strict=False))
-        .otherwise(col("rtgs_date", pl.Date)).alias("rtgs_date"),
-        pl.when(is_list).then(rtgs_blob.str.extract(r"/\s*([0-9A-Za-z\-]+)\s*</a>", 1))
-        .otherwise(rtgs_blob).alias("rtgs_number"),
-        pl.coalesce([col("list_budgethead"), col("budget_head_name"),
-                     pl.when(is_list).then(col("budgethead")).otherwise(None)]
-                    ).alias("list_budgethead"),
-        pl.coalesce([col("list_favname"),
-                     pl.when(is_list).then(col("name")).otherwise(None)]).alias("list_favname"),
-        pl.coalesce([col("gross", pl.Float64),
-                     pl.when(is_list).then(col("amount", pl.Float64)).otherwise(None)]
-                    ).alias("gross"),
-    ])
-
-
 def _add_payment_columns(work):
-    """Derive payment IDs, job fields, and work-order fields."""
-    detail = pl.col("source_file").str.contains("_details")
-    exprs = [
-        pl.when(detail)
-        .then(pl.col("source_file").str.extract(r"/(\d+)\.json$", 1))
-        .otherwise(_column(work, "work_bill_id", pl.String).cast(pl.String))
-        .alias("work_bill_id")
-    ]
+    """Derive job and work-order fields from the response text."""
+    exprs = []
 
     if "job" in work.columns:
         job_flat = pl.col("job").str.replace_all("<br/>", " ")
@@ -1219,14 +941,10 @@ def _add_receipt_payer(work):
     def nonblank(expr):
         return pl.when(expr.cast(pl.Utf8).str.strip_chars() == "").then(None).otherwise(expr)
 
-    list_only = (
-        (pl.col("source_type") == "list_file") if "source_type" in work.columns else pl.lit(False)
-    )
     return work.with_columns(
         pl.coalesce([
             nonblank(_column(work, "list_receiptname")),
             _column(work, "detail_payer_name"),
-            pl.when(list_only).then(nonblank(_column(work, "name"))).otherwise(None),
         ]).alias("payer_name")
     )
 
@@ -1254,21 +972,43 @@ def _add_ward_columns(work):
     ])
 
 
+def curated_dtype(source, name):
+    if name in {"ward_number", "year", "month"}:
+        return pl.Int32
+    if source in INT_COLUMNS:
+        return pl.Int64
+    if source in FLOAT_COLUMNS:
+        return pl.Float64
+    if source in DATETIME_COLUMNS:
+        return pl.Datetime("us")
+    if source in DATE_COLUMNS | ISO_DATE_COLUMNS | {"work_order_date"}:
+        return pl.Date
+    return pl.String
+
+
 def build_curated(df, data_type):
     """Build the typed, ordered, published dataset."""
     work = df
     if data_type == "payments":
         work = _add_payment_columns(work)
     if data_type == "receipts":
+        work = work.with_columns(pl.coalesce([_column(work,"list_amount",pl.Float64),_column(work,"amount",pl.Float64)]).alias("amount"))
         work = _add_receipt_payer(work)
     if data_type in ("payments", "receipts"):
         work = _add_ward_columns(work)
     if data_type == "dc_bills":
-        work = _reconstruct_dc_list_rows(work)
+        work = work.with_columns(pl.coalesce(
+            _column(work, "list_budgethead"), _column(work, "budget_head_name")
+        ).alias("list_budgethead"))
+
+    if "files" in work.columns:
+        work = work.with_columns(pl.col("files").map_elements(
+            compact_files, return_dtype=pl.String).alias("files"))
 
     curated = work.select([
-        pl.col(src).alias(out)
-        for src, out in curated_schema(data_type) if src in work.columns
+        (pl.col(src) if src in work.columns else pl.lit(None))
+        .cast(curated_dtype(src, out), strict=False).alias(out)
+        for src, out in curated_schema(data_type)
     ])
 
     blankable = [c for c in _PAYMENT_EMPTY_TO_NULL if c in curated.columns]
@@ -1277,10 +1017,6 @@ def build_curated(df, data_type):
             pl.when(pl.col(c).cast(pl.Utf8).str.strip_chars() == "").then(None)
             .otherwise(pl.col(c)).alias(c) for c in blankable
         ])
-
-    int_casts = [pl.col(c).cast(pl.Int32) for c in ("year", "month") if c in curated.columns]
-    if int_casts:
-        curated = curated.with_columns(int_casts)
 
     # Portal deduction totals are unreliable; gross minus net is consistent.
     if data_type == "dc_bills" and {"gross_amount", "net_amount"}.issubset(curated.columns):
@@ -1296,300 +1032,393 @@ def build_curated(df, data_type):
 # --- Output -----------------------------------------------------------------
 
 
-def dataset_slug(data_type):
-    """The published file stem, which a source may rename to avoid a clash."""
-    return PARSE_CONFIG[data_type].get("slug") or data_type.replace("_", "-")
-
-
-def dataset_paths(data_type):
-    """The internal full dataset, plus the published Parquet and zipped CSV."""
-    slug = dataset_slug(data_type)
-    return (
-        DATA_DIR / "full" / f"{slug}.parquet",
-        DATA_DIR / f"{slug}.parquet",
-        DATA_DIR / f"{slug}.csv.zip",
-    )
-
-
-def write_parquet(df, path):
+def write_parquet(df, path, metadata=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(f"{path.suffix}.tmp")
-    df.write_parquet(temporary, compression="zstd")
+    df.write_parquet(temporary, compression="zstd", metadata=metadata)
     temporary.replace(path)
 
 
 def write_csv_zip(df, zip_path, arcname):
     """Write df to a single CSV compressed inside a .csv.zip archive."""
     zip_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp:
-        csv_path = Path(tmp) / arcname
-        df.write_csv(csv_path)
-        temporary = zip_path.with_suffix(f"{zip_path.suffix}.tmp")
-        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-            archive.write(csv_path, arcname=arcname)
-        temporary.replace(zip_path)
+    temporary = zip_path.with_suffix(f"{zip_path.suffix}.tmp")
+    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        with archive.open(arcname, "w", force_zip64=True) as stream:
+            # Polars may spool a non-seekable Python stream to an uncompressed
+            # temporary file. Bounded strings avoid that multi-GB disk spike.
+            for index, batch in enumerate(df.iter_slices(n_rows=1000)):
+                stream.write(batch.write_csv(include_header=index == 0).encode("utf-8"))
+            if df.is_empty():
+                stream.write(df.write_csv().encode("utf-8"))
+    temporary.replace(zip_path)
 
 
-def load_existing_dataset(data_type):
-    path = dataset_paths(data_type)[0]
+# --- Portable resume state --------------------------------------------------
+
+RESUME_KEY = "blr.resume.v1"
+BATCH_VERSION = 2
+DATA_DIR = Path("data")
+
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def file_hash(path):
     if not path.exists():
         return None
-    try:
-        return pl.read_parquet(path)
-    except Exception as e:
-        logger.warning(f"Could not read existing {path} ({e}); rebuilding from scratch")
-        return None
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
-def write_outputs(combined, data_type):
-    """Persist the full working set plus the curated Parquet and zipped CSV."""
-    full_path, curated_path, csv_path = dataset_paths(data_type)
-    write_parquet(combined, full_path)
-    logger.info(
-        f"Full set: {combined.height} rows, {len(combined.columns)} columns -> {full_path}")
-
-    curated = build_curated(combined, data_type)
-    write_parquet(curated, curated_path)
-    write_csv_zip(curated, csv_path, csv_path.name.removesuffix(".zip"))
-    logger.info(f"Curated set: {curated.height} rows, {len(curated.columns)} columns "
-                f"-> {curated_path} (+ .csv.zip)")
+def dataset_path(data_type):
+    slug = PARSE_CONFIG[data_type].get("slug", data_type.replace("_", "-"))
+    return DATA_DIR / f"{slug}.parquet"
 
 
-# --- Pipeline ---------------------------------------------------------------
+def resume_state(data_type):
+    """Read portable progress from the same file as the published rows."""
+    path = dataset_path(data_type)
+    value = pl.read_parquet_metadata(path).get(RESUME_KEY) if path.exists() else None
+    if value is None:
+        return {"done": {}, "pending": {}, "months": []}
+    return json.loads(zlib.decompress(base64.b64decode(value)))
 
 
-def _group_detail_files(detail_files):
-    grouped = {}
-    for path in detail_files:
-        year, month = extract_path_info(path)
-        if year and month:
-            grouped.setdefault((year, month), []).append(path)
-    return grouped
+def period_key(year, month):
+    return f"{year}/{month:02d}"
 
 
-def _write_batches(frames, temp_dir, name, intermediate):
-    """Concatenate parsed frames into intermediate Parquet files of BATCH_SIZE rows."""
-    batch, index = [], 0
-    for frame in frames:
-        batch.append(frame)
-        if len(batch) >= BATCH_SIZE:
-            _flush_batch(batch, temp_dir / f"{name}_{index}.parquet", intermediate)
-            batch, index = [], index + 1
-    _flush_batch(batch, temp_dir / f"{name}_{index}.parquet", intermediate)
+def parse_updates(records, kind):
+    cfg = PARSE_CONFIG[kind]
+    rows = []
+    empty_fields = {}
+    for record in records:
+        if record["sections"] is None:
+            continue
+        identity, sections = record["id"], record["sections"]
+        parser = parse_payment_detail if record["entry"].get("_recovery") else cfg["parser"]
+        row = parser(record)
+        rows.append(row)
+        # Missing sections are never confused with explicitly empty arrays.
+        cleared = set()
+        for section, columns in {
+            "files": {"files"},
+            "approval_levels": {"approvals", "approver_name", "approval_date", "approval_id",
+                                "approval_system_type", "approval_remarks"},
+            "fill_data_2": {"receipt_items", "account_head", "audit_recovery"},
+            "fill_data_3": {"receipt_instruments", "payment_mode", "instrument_bank",
+                            "instrument_number", "instrument_date"},
+        }.items():
+            if section in sections and sections[section] == []:
+                cleared.update(columns)
+        empty_fields[identity] = cleared
+    if not rows:
+        return None, empty_fields
+    raw = cast_columns(denull_columns(pl.from_dicts(rows, infer_schema_length=None, strict=False)))
+    return build_curated(raw, kind), empty_fields
 
 
-def _flush_batch(batch, path, intermediate):
+def merge_rows(existing, updates, key, empty_fields):
+    if updates is None:
+        return existing
+    # Multiple reporting periods can reference one bill. Deterministic latest
+    # reporting period supplies scalars; RTGS legs are folded separately below.
+    updates = updates.sort(["year", "month"]).unique(subset=key, keep="last", maintain_order=True)
+    if existing is None:
+        return updates
+    joined = updates.join(existing, on=key, how="left", suffix="__old")
+    expressions = []
+    for name in updates.columns:
+        if name == key or name not in existing.columns:
+            continue
+        clears = [identity for identity, fields in empty_fields.items() if name in fields]
+        value = pl.coalesce(name, name + "__old")
+        if clears:
+            value = pl.when(pl.col(key).is_in(clears)).then(pl.col(name)).otherwise(value)
+        expressions.append(value.alias(name))
+    joined = joined.with_columns(expressions).drop([c for c in joined.columns if c.endswith("__old")])
+    untouched = existing.join(updates.select(key), on=key, how="anti")
+    return pl.concat([untouched, joined], how="diagonal_relaxed")
+
+
+def fold_rtgs(frame, records, kind, existing):
+    if kind != "payments" or frame is None:
+        return frame
+    observations = {}
+    for record in records:
+        # Failed requests do not change the published row or its period.
+        if record["sections"] is None:
+            continue
+        identity = record["id"]
+        for number, date in record["entry"].get("_listed_rtgs_legs", SOURCE["rtgs_legs"](record["entry"])):
+            observations.setdefault(identity, set()).add((datetime.strptime(date, "%d-%b-%Y").date(), number))
+    if not observations:
+        return frame
+    retained = pl.concat([df.select("work_bill_id", "rtgs_date", "rtgs_number", "rtgs_legs")
+                          for df in (existing, frame) if df is not None], how="vertical_relaxed")
+    for row in retained.filter(pl.col("work_bill_id").is_in(list(observations))).iter_rows(named=True):
+        legs = observations[row["work_bill_id"]]
+        if row["rtgs_date"]:
+            legs.add((row["rtgs_date"], row["rtgs_number"]))
+        for leg in json.loads(row["rtgs_legs"] or "[]"):
+            legs.add((datetime.strptime(leg["date"], "%Y-%m-%d").date(), leg.get("number")))
+    rows = []
+    for identity, legs in sorted(observations.items()):
+        ordered = sorted(legs, key=lambda leg: (leg[0], leg[1] or ""))
+        date, number = ordered[0]
+        rows.append({"work_bill_id": identity, "_date": date, "_number": number,
+                     "_legs": encoded([{"date": d.isoformat(), "number": n} for d, n in ordered])
+                     if len(ordered) > 1 else None})
+    lookup = pl.from_dicts(rows, schema={"work_bill_id": pl.String, "_date": pl.Date,
+                                      "_number": pl.String, "_legs": pl.String})
+    result = frame.join(lookup, on="work_bill_id", how="left")
+    present = pl.col("_date").is_not_null()
+    expressions = [pl.when(present).then(pl.col("_date")).otherwise(pl.col("rtgs_date")).alias("rtgs_date"),
+                   pl.when(present).then(pl.col("_date")).otherwise(pl.col("date")).alias("date"),
+                   pl.when(present).then(pl.col("_number")).otherwise(pl.col("rtgs_number")).alias("rtgs_number"),
+                   pl.when(present).then(pl.col("_legs")).otherwise(pl.col("rtgs_legs")).alias("rtgs_legs")]
+    if SOURCE["rtgs_sets_period"]:
+        expressions += [pl.when(present).then(pl.col("_date").dt.year()).otherwise(pl.col("year")).alias("year"),
+                        pl.when(present).then(pl.col("_date").dt.month()).otherwise(pl.col("month")).alias("month")]
+    return result.with_columns(expressions).drop("_date", "_number", "_legs")
+
+
+def enrich_wards(frame, kind):
+    """Fill missing wards using unambiguous committed bill or job matches."""
+    if kind != "payments" or frame is None:
+        return frame
+    other_path = DATA_DIR / ("payments.parquet" if PARSE_CONFIG[kind].get("slug") == "bills" else "bills.parquet")
+    sources = [frame]
+    if other_path.exists():
+        sources.append(pl.read_parquet(other_path))
+    fields = ["ward_number", "ward_name", "ward_scheme"]
+    for key in ("work_bill_id", "job_number"):
+        known = pl.concat([df.select(key, *fields) for df in sources], how="vertical_relaxed")
+        known = known.drop_nulls([key, "ward_number"]).unique().group_by(key).agg(
+            [pl.col(name) for name in fields]).filter(pl.col("ward_number").list.len() == 1)
+        known = known.with_columns([pl.col(name).list.first() for name in fields])
+        joined = frame.join(known, on=key, how="left", suffix="__ward")
+        missing = pl.col("ward_number").is_null()
+        frame = joined.with_columns([
+            pl.when(missing).then(pl.col(name + "__ward")).otherwise(pl.col(name)).alias(name)
+            for name in fields]).drop([name + "__ward" for name in fields])
+    return frame
+
+
+def apply_ward_result(frame, state, result, kind):
+    """Apply only unambiguous wards, retaining independent lookup retry state."""
+    if kind not in {"payments", "receipts"}:
+        raise ValueError("Ward results are only supported for payments and receipts")
+    matched = result["matched"]
+    buckets = ("unmatched", "ambiguous", "pending")
+    groups = [set(matched), *(set(result[name]) for name in buckets)]
+    if sum(map(len, groups)) != len(set().union(*groups)):
+        raise ValueError("Ward result classifications overlap")
+    if result["failed"] and (matched or result["unmatched"] or result["ambiguous"]):
+        raise ValueError("Partial ward lookups cannot establish membership")
+    target = set().union(*groups)
+    saved = state.setdefault("ward_lookups", {}).setdefault(str(result["year"]), {})
+    for name in buckets:
+        saved[name] = sorted((set(saved.get(name, [])) - target) | set(result[name]))
+    if frame is None or not matched:
+        return frame
+    key = PARSE_CONFIG[kind]["row_key"]
+    lookup = _add_ward_columns(pl.DataFrame({key: list(matched), "ward": list(matched.values())}))
+    if lookup["ward_number"].null_count() or lookup["ward_scheme"].null_count():
+        raise ValueError("Unrecognized ward label")
+    fields = ["ward_number", "ward_name", "ward_scheme"]
+    joined = frame.join(lookup.select(key, *fields), on=key, how="left", suffix="__ward",
+                        maintain_order="left")
+    return joined.with_columns([
+        pl.when(pl.col("ward_number").is_null()).then(pl.col(name + "__ward"))
+        .otherwise(pl.col(name)).alias(name) for name in fields
+    ]).drop([name + "__ward" for name in fields])
+
+
+def validate_replacement(previous, current, key, explicit_clears):
+    if current[key].null_count() or current[key].n_unique() != current.height:
+        raise RuntimeError(f"Null or duplicate {key} in output")
+    if previous is None:
+        return
+    if previous.join(current.select(key), on=key, how="anti").height:
+        raise RuntimeError(f"Refusing to remove published {key} IDs")
+    money = [name for name, dtype in current.schema.items() if dtype == pl.Float64 and name in previous.columns]
+    compared = previous.join(current.select(key, *money), on=key, suffix="__new")
+    for name in money:
+        allowed = [identity for identity, fields in explicit_clears.items() if name in fields]
+        lost = compared.filter(pl.col(name).is_not_null() & pl.col(name + "__new").is_null()
+                               & ~pl.col(key).is_in(allowed))
+        if lost.height:
+            raise RuntimeError(f"Refusing to erase {name} for {lost.height} retained rows")
+
+
+def save_dataset(data_type, frame, state, data_changed):
+    """Replace CSV first and Parquet last; Parquet owns both rows and progress."""
+    path = dataset_path(data_type)
+    csv_path = path.with_suffix(".csv.zip")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".export-", dir=DATA_DIR) as directory:
+        staged = Path(directory) / path.name
+        csv_staged = Path(directory) / csv_path.name
+        if data_changed or not csv_path.exists() or state.get("csv_sha256") != file_hash(csv_path):
+            write_csv_zip(frame, csv_staged, csv_path.name.removesuffix(".zip"))
+            with zipfile.ZipFile(csv_staged) as archive:
+                if archive.testzip() is not None:
+                    raise RuntimeError("Invalid staged CSV archive")
+        state["csv_sha256"] = file_hash(csv_staged if csv_staged.exists() else csv_path)
+        metadata = pl.read_parquet_metadata(path) if path.exists() else {}
+        metadata.pop("ARROW:schema", None)
+        metadata[RESUME_KEY] = base64.b64encode(zlib.compress(encoded(state).encode())).decode()
+        write_parquet(frame, staged, metadata)
+        if pl.scan_parquet(staged).select(pl.len()).collect().item() != frame.height:
+            raise RuntimeError("Staged Parquet row count changed")
+        if csv_staged.exists():
+            csv_staged.replace(csv_path)
+        staged.replace(path)
+
+
+def apply_dataset(batch_path, data_type):
+    """Normalize one dataset's explicit batch, then merge and publish once."""
+    from fetch import _entry_id, detail_endpoints, valid_detail_section
+
+    path = dataset_path(data_type)
+    previous = pl.read_parquet(path) if path.exists() else None
+    state = resume_state(data_type)
+    before = encoded(state)
+    pending_months = {tuple(period) for period in state["months"]}
+    updates, observations, batch = [], [], []
+    clear_fields = {}
+    ward_results = []
+    failures = 0
+
+    def consume(records):
+        parsed, clears = parse_updates(records, data_type)
+        clear_fields.update(clears)
+        if parsed is not None:
+            updates.append(parsed)
+        if data_type == "payments":
+            observations.extend({"id": r["id"], "sections": {},
+                                 "entry": {key: r["entry"][key] for key in
+                                           ("brnumber", "brdetails", "_listed_rtgs_legs") if key in r["entry"]}}
+                                for r in records if r["sections"] is not None)
+
+    with batch_path.open(encoding="utf-8") as stream:
+        for line in stream:
+            record = json.loads(line)
+            if "ward_result" in record:
+                ward_results.append(record["ward_result"])
+                failures += record["ward_result"]["failed"]
+                continue
+            if "month_status" in record:
+                period = tuple(record["month_status"])
+                if record["failed"]:
+                    pending_months.add(period)
+                    failures += 1
+                else:
+                    pending_months.discard(period)
+                continue
+            identity, entry = record["id"], record["entry"]
+            if not identity or identity != _entry_id(entry):
+                raise ValueError("Batch identity does not match source entry")
+            complete = record["sections"] is not None
+            if complete:
+                endpoints = detail_endpoints(data_type, entry)
+                if not endpoints or any(not valid_detail_section(key, record["sections"].get(key)) for key in endpoints):
+                    raise ValueError("Batch contains invalid or incomplete endpoint sections")
+            failures += not complete
+            period = period_key(record["year"], record["month"])
+            if complete:
+                state["done"].setdefault(period, {})[identity] = record["fingerprint"]
+                state["pending"].get(period, {}).pop(identity, None)
+            else:
+                state["pending"].setdefault(period, {})[identity] = entry
+            batch.append(record)
+            if len(batch) >= BATCH_SIZE:
+                consume(batch)
+                batch = []
     if batch:
-        pl.concat(batch, how="diagonal").write_parquet(path, compression="zstd")
-        intermediate.append(path)
+        consume(batch)
+    state["months"] = sorted(pending_months)
+    state["pending"] = {period: entries for period, entries in state["pending"].items() if entries}
+    frame = previous
+    if updates:
+        parsed = pl.concat(updates, how="vertical_relaxed")
+        key = PARSE_CONFIG[data_type]["row_key"]
+        frame = merge_rows(previous, parsed, key, clear_fields)
+        frame = enrich_wards(fold_rtgs(frame, observations, data_type, previous), data_type)
+        if data_type == "dc_bills":
+            frame = frame.with_columns((pl.col("gross_amount") - pl.col("net_amount")).alias("deduction_amount"))
+        frame = frame.cast({out: curated_dtype(src, out) for src, out in curated_schema(data_type)}, strict=False)
+        sort = CURATED_SORT_COLS.get(data_type, ["year", "month"])
+        frame = frame.sort([*sort, key], descending=[True] * len(sort) + [False], nulls_last=True)
+        validate_replacement(previous, frame, key, clear_fields)
+    for result in ward_results:
+        frame = apply_ward_result(frame, state, result, data_type)
+    if frame is not None and data_type == "dc_bills":
+        frame = normalize_dc_rtgs(frame)
+    changed = frame is not None and (previous is None or not frame.equals(previous))
+    csv_path = path.with_suffix(".csv.zip")
+    repair_csv = path.exists() and (not csv_path.exists() or
+                  (state.get("csv_sha256") is not None and state["csv_sha256"] != file_hash(csv_path)))
+    if changed or encoded(state) != before or repair_csv:
+        if frame is None:
+            frame = pl.DataFrame(schema={out: curated_dtype(src, out) for src, out in curated_schema(data_type)})
+        save_dataset(data_type, frame, state, changed)
+    return failures
 
 
-def _parse_jobs(jobs, desc):
-    """Run each parse job, skipping the ones that fail."""
-    for label, parse, args in tqdm(jobs, desc=desc, unit="rec"):
-        try:
-            frame = parse(*args)
-        except Exception as e:
-            logger.error(f"Error processing {label}: {e}")
-            continue
-        if frame is not None:
-            yield denull_columns(frame)
+def apply_batch(path):
+    """Reject stale input before publishing; never discover files from raw caches."""
+    import fetch
 
-
-def _combine_batches(intermediate):
-    logger.info(f"Combining {len(intermediate)} intermediate files...")
-    columns, types = set(), {}
-    for path in intermediate:
-        schema = pl.read_parquet_schema(path)
-        columns.update(schema)
-        for name, dtype in schema.items():
-            types.setdefault(name, dtype)
-    columns = sorted(columns)
-    logger.info(f"Found {len(columns)} unique columns")
-
-    chunks = []
-    for start in range(0, len(intermediate), 50):
-        frames = []
-        for path in intermediate[start:start + 50]:
-            frame = pl.read_parquet(path)
-            missing = [
-                pl.lit(None, dtype=types.get(name, pl.Utf8)).alias(name)
-                for name in columns if name not in frame.columns
-            ]
-            if missing:
-                frame = frame.with_columns(missing)
-            frames.append(frame.select(columns))
-        if frames:
-            chunks.append(pl.concat(frames, how="diagonal"))
-    return chunks[0] if len(chunks) == 1 else pl.concat(chunks, how="diagonal")
-
-
-def _log_date_range(frame):
-    if not {"year", "month"}.issubset(frame.columns):
-        return
-    year_min, year_max = frame["year"].min(), frame["year"].max()
-    if year_min is None or year_max is None:
-        return
-    month_min = frame.filter(pl.col("year") == year_min)["month"].min()
-    month_max = frame.filter(pl.col("year") == year_max)["month"].max()
-    if month_min is not None and month_max is not None:
-        logger.info(f"Date range: {year_min}-{month_min:02d} to {year_max}-{month_max:02d}")
-
-
-def _parse_changed_months(data_type, cfg, ward_names, versions, temp_dir, intermediate):
-    """Parse every detail file and list-only entry whose source version changed."""
-    detail_versions, list_versions, detail_keys = versions
-    detail_files = find_detail_files(data_type)
-    list_months = find_list_months(data_type)
-    files_by_month = _group_detail_files(detail_files)
-    logger.info(
-        f"Found {len(detail_files)} detail files across {len(files_by_month)} months, "
-        f"{len(list_months)} list files"
-    )
-
-    for year, month in sorted(set(files_by_month) | set(list_months)):
-        month_files = files_by_month.get((year, month), [])
-        file_versions = {}
-        if month_files:
-            context = context_version(data_type, year, month, cfg)
-            file_versions = {p: f"{path_version(p)}|{context}" for p in month_files}
-            month_files = [
-                p for p in month_files if detail_versions.get(str(p)) != file_versions[p]
-            ]
-
-        list_file = list_path(data_type, year, month)
-        list_version = path_version(list_file)
-        list_lookup = load_list_lookup(data_type, year, month)
-        detailed = {p.stem for p in files_by_month.get((year, month), [])}
-        extra_list = [
-            (entry_id, entry) for entry_id, entry in list_lookup.items()
-            if entry_id not in detailed
-            and entry_id not in detail_keys
-            and list_versions.get(entry_id) != list_version
-        ]
-        if not month_files and not extra_list:
-            continue
-
-        logger.info(f"Processing {data_type} {year}-{month:02d} ({len(month_files)} new "
-                    f"detail files, {len(extra_list)} list-only entries)")
-        ward_lookup = (
-            load_ward_lookup(data_type, year, ward_names)
-            if month_files and cfg["wards"] else None
-        )
-        jobs = [
-            (str(path), cfg["parser"], (path, list_lookup, ward_lookup, file_versions[path]))
-            for path in month_files
-        ] + [
-            (f"list entry {entry_id}", parse_list_entry,
-             (entry, year, month, list_file, cfg, list_version))
-            for entry_id, entry in extra_list
-        ]
-        _write_batches(
-            _parse_jobs(jobs, f"{year}-{month:02d}"),
-            temp_dir, f"batch_{year}_{month:02d}", intermediate,
-        )
-
-    return list_months
-
-
-def process_data_type(data_type, ward_names, reparse=False):
-    logger.info(f"Processing {data_type}..." + (" (full reparse)" if reparse else ""))
-    cfg = PARSE_CONFIG[data_type]
-
-    existing = None if reparse else load_existing_dataset(data_type)
-    if existing is not None:
-        existing = ensure_row_key(existing, cfg)
-    detail_versions, list_versions = build_source_versions(existing, cfg)
-    versions = (detail_versions, list_versions, existing_detail_keys(existing, cfg["row_key"]))
-    if existing is not None:
-        logger.info(
-            f"Incremental: {existing.height} existing rows; "
-            f"{len(detail_versions)} versioned details, {len(list_versions)} versioned list rows"
-        )
-
-    temp_dir = Path(tempfile.mkdtemp(prefix=f"parse_{data_type}_"))
-    intermediate = []
-    try:
-        list_months = _parse_changed_months(
-            data_type, cfg, ward_names, versions, temp_dir, intermediate
-        )
-
-        if not intermediate:
-            if existing is None:
-                logger.warning(f"No data extracted for {data_type}")
-                return
-            row_key = cfg["row_key"]
-            duplicates = (
-                existing.height - existing[row_key].n_unique()
-                if row_key in existing.columns else 0
-            )
-            logger.info(f"No changed sources; {existing.height} rows")
-            if duplicates:
-                logger.info(f"Removing {duplicates} duplicate IDs")
-                existing = dedupe_dataset(existing, cfg)
-            combined, legs_changed = finalize_dataset(existing, data_type, list_months)
-            if duplicates or legs_changed or not dataset_paths(data_type)[1].exists():
-                write_outputs(combined, data_type)
-            return
-
-        new_df = cast_columns(_combine_batches(intermediate))
-        if existing is not None:
-            combined = merge_incremental(existing, new_df, cfg)
-            logger.info(f"Merged {new_df.height} new rows into {existing.height} existing")
-        else:
-            combined = dedupe_dataset(new_df, cfg)
-        combined, _ = finalize_dataset(combined, data_type, list_months)
-        logger.info(f"Combined: {len(combined)} rows, {len(combined.columns)} columns")
-
-        write_outputs(combined, data_type)
-        _log_date_range(combined)
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-
-def _types(value):
-    return [item.strip() for item in value.split(",") if item.strip()]
+    with Path(path).open(encoding="utf-8") as stream:
+        header = json.loads(next(stream))
+        if header.get("version") != BATCH_VERSION:
+            raise ValueError("Unsupported batch version; fetch a new batch")
+        use_source(header["source"])
+        fetch.use_source(header["source"])
+        for name, digest in header["baselines"].items():
+            if file_hash(DATA_DIR / name) != digest:
+                raise RuntimeError("Stale batch: baseline changed; fetch a new batch")
+        with tempfile.TemporaryDirectory(prefix="municipal-parse-") as directory:
+            files = {kind: Path(directory) / f"{kind}.jsonl" for kind in header["types"]}
+            writers = {kind: path.open("w", encoding="utf-8") for kind, path in files.items()}
+            try:
+                for line in stream:
+                    record = json.loads(line)
+                    writers[record["type"]].write(encoded(record) + "\n")
+            finally:
+                for writer in writers.values():
+                    writer.close()
+            failures = sum(apply_dataset(path, kind) for kind, path in files.items())
+            return int(bool(failures))
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(
-        description="Build BBMP Parquet and zipped CSV datasets from raw JSON",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    parser.add_argument("--source", choices=sorted(SOURCES), default=DEFAULT_SOURCE,
-                        help="Which fetched source to parse")
-    parser.add_argument("--types", type=_types, default=None,
-                        help="Comma-separated data types (default: every type of the source)")
-    parser.add_argument("--reparse", action="store_true",
-                        help="Rebuild each dataset from all raw files, ignoring the "
-                             "existing Parquet")
+    parser = argparse.ArgumentParser(description="Apply a fetch batch to the published datasets")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--batch", type=Path)
+    action.add_argument("--repair-dc-rtgs", action="store_true",
+                        help="Repair retained DC RTGS report cells locally in both exports")
     args = parser.parse_args(argv)
-    use_source(args.source)
-    args.types = args.types or list(PARSE_CONFIG)
-    if unknown := sorted(set(args.types) - set(PARSE_CONFIG)):
-        parser.error(
-            f"source {args.source} does not publish: {','.join(unknown)} "
-            f"(available: {','.join(PARSE_CONFIG)})"
-        )
-
-    if not RAW_DIR.exists():
-        parser.error(f"raw directory does not exist: {RAW_DIR}")
-    (DATA_DIR / "full").mkdir(parents=True, exist_ok=True)
-
-    ward_names = load_ward_dropdown()
-    failures = 0
-    for data_type in args.types:
-        try:
-            process_data_type(data_type, ward_names, reparse=args.reparse)
-        except Exception as e:
-            failures += 1
-            logger.error(f"Error processing {data_type}: {e}", exc_info=True)
-
-    if failures:
-        logger.error(f"Parsing incomplete: {failures} dataset(s) failed")
-        return 1
-    logger.info("Parsing complete!")
-    return 0
+    if args.repair_dc_rtgs:
+        use_source("ifms")
+        path = dataset_path("dc_bills")
+        previous = pl.read_parquet(path)
+        current = normalize_dc_rtgs(previous)
+        changed = not previous.equals(current)
+        if changed:
+            validate_replacement(previous, current, "dc_bill_id", {})
+            save_dataset("dc_bills", current, resume_state("dc_bills"), True)
+        logger.info("DC RTGS repair: %s changed rows", previous.select(
+            pl.col("rtgs_number").ne_missing(current["rtgs_number"]).sum()).item())
+        return 0
+    return apply_batch(args.batch)
 
 
 if __name__ == "__main__":

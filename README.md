@@ -1,8 +1,9 @@
 # blr-municipal-accounts
 
-Tidy dataset of municipal accounts for Bengaluru. Works bills, payments, receipts and DC bills for BBMP/GBA, sourced from the [IFMS Portal](https://account.bbmpgov.in/vsswb/) and the [Works Bill Portal](https://account.bbmpgov.in/PublicView/?l=1).
+Tidy dataset of municipal accounts for Bengaluru. Works bills, payments, receipts and DC bills for BBMP/GBA, sourced from the [IFMS Portal](https://accounts.bbmp.gov.in/vssWB/) and the [Works Bill Portal](https://accounts.bbmp.gov.in/PublicView/?l=1).
 
 View the raw dataset for:
+
 - [Bills](https://hyparam.github.io/demos/hyparquet/?key=https%3A%2F%2Fraw.githubusercontent.com%2FVonter%2Fblr-municipal-accounts%2Fmain%2Fdata%2Fbills.parquet)
 - [Payments](https://hyparam.github.io/demos/hyparquet/?key=https%3A%2F%2Fraw.githubusercontent.com%2FVonter%2Fblr-municipal-accounts%2Fmain%2Fdata%2Fpayments.parquet)
 - [Receipts](https://hyparam.github.io/demos/hyparquet/?key=https%3A%2F%2Fraw.githubusercontent.com%2FVonter%2Fblr-municipal-accounts%2Fmain%2Fdata%2Freceipts.parquet)
@@ -30,8 +31,8 @@ The source data is fetched from one of two BBMP portals:
 
 ## Scripts
 
-* [`fetch.py`](fetch.py): Fetch monthly lists, and details of works bills, payments, receipts and DC bills
-* [`parse.py`](parse.py): Parse lists and details into the published Parquet and zipped CSV datasets
+* [`fetch.py`](fetch.py): Fetch monthly lists and individual detail sections
+* [`parse.py`](parse.py): Parse source responses into Parquet and zipped CSV
 
 ## Generate
 
@@ -39,8 +40,8 @@ Install [uv](https://docs.astral.sh/uv/), then run:
 
 ```sh
 uv sync
-uv run fetch.py
-uv run parse.py
+uv run fetch.py --source ifms --parse
+uv run fetch.py --source publicview --parse
 ```
 
 ## License
@@ -62,8 +63,8 @@ As long as you:
 
 ## Credits
 
-- [IFMS Portal](https://account.bbmpgov.in/vsswb/)
-- [BBMP Works Bill Public View](https://account.bbmpgov.in/PublicView/?l=1)
+- [IFMS Portal](https://accounts.bbmp.gov.in/vssWB/)
+- [BBMP Works Bill Public View](https://accounts.bbmp.gov.in/PublicView/?l=1)
 
 ## AI Declaration
 

@@ -4,12 +4,12 @@ The source data is fetched from two BBMP portals:
 
 | Source | Endpoint | Datasets |
 |--------|----------|----------|
-| `publicview` | [Works Bill Public View](https://account.bbmpgov.in/PublicView/?l=1) | bills |
-| `ifms` | [IFMS Portal](https://account.bbmpgov.in/vsswb/) | payments, receipts, DC bills |
+| `publicview` | [Works Bill Public View](https://accounts.bbmp.gov.in/PublicView/?l=1) | bills |
+| `ifms` | [IFMS Portal](https://accounts.bbmp.gov.in/vssWB/) | payments, receipts, DC bills |
 
-The `ifms` endpoints no longer return data. Only `publicview` is used by default.
-It has details on works bills, published as the `bills` dataset that contains
-similar columns to the `payments` dataset from `ifms`.
+The current IFMS endpoints serve payments, receipts and DC bills.
+`publicview` is the default source for work bills, supplemented by payment-linked
+job recovery.
 
 Each dataset is published as a Parquet file and an equivalent zipped CSV.
 The two formats carry identical rows and columns.
@@ -20,7 +20,8 @@ in reverse chronological order.
 
 `year` and `month` are the reporting period the row was listed under at source.
 They are kept alongside `date` because they both can vary. For
-payments and receipts `date` always falls inside the reporting period. For DC
+payments `date` identifies the first RTGS leg. Receipt dates are retained as
+reported, including occasional dates outside the reporting period. For DC
 bills it is the bill date, which precedes the period, the period follows the RTGS
 disbursement, for about two thirds of rows. Use `year`/`month` for period
 filtering, and `date` for the event the row records. In `bills` the period
@@ -48,8 +49,8 @@ Engineer wings numbered 300+). DC bills carry no ward.
 
 ### [bills.parquet](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/bills.parquet) / [bills.csv.zip](https://raw.githubusercontent.com/Vonter/blr-municipal-accounts/main/data/bills.csv.zip)
 
-Each row is a work bill as published on the
-[Works Bill Public View](https://account.bbmpgov.in/PublicView/?l=1).
+Each row is a work bill from the
+[Works Bill Public View](https://accounts.bbmp.gov.in/PublicView/?l=1).
 
 PublicView lists a bill under the month its Detailed Bill Register (BR) entry was
 raised. `year`/`month` therefore track the BR date, which `dbr_date` also
@@ -101,7 +102,7 @@ rather than published empty.
 | approval_id | int64 | Final approval identifier |
 | approval_system_type | string | System type recorded against the final approval |
 | approval_remarks | string | Final approval remarks |
-| files | string | JSON array of attached files (`name`, `type`, `remarks`) |
+| files | string | JSON array of attachment metadata (see [Attachments](#attachments)) |
 | year | int32 | Reporting year |
 | month | int32 | Reporting month |
 
@@ -155,12 +156,15 @@ describe the first disbursement, and `rtgs_legs` lists every leg.
 | rtgs_legs | string | JSON array of every RTGS leg (`number`, `date`), oldest first; populated only when the bill was disbursed more than once |
 | current_level | int64 | Current workflow level |
 | current_level_name | string | Name of the current workflow level |
-| tvcc_required | string | Whether TVCC clearance is required |
+| tvcc_required | int64 | Whether TVCC clearance is required |
 | approval_date | datetime | Final approval timestamp |
 | approval_id | int64 | Final approval identifier |
 | approval_system_type | string | System type recorded against the final approval |
 | approval_remarks | string | Final approval remarks |
-| files | string | JSON array of attached files (`name`, `type`, `remarks`) |
+| files | string | JSON array of attachment metadata (see [Attachments](#attachments)) |
+| deductions | string | Complete source deduction object as JSON |
+| other_deductions | string | JSON object of captioned further deductions |
+| approvals | string | JSON array of the complete returned approval trail |
 | year | int32 | Reporting year |
 | month | int32 | Reporting month |
 
@@ -179,13 +183,14 @@ Each row is a receipt (collection) recorded on the IFMS Portal.
 | receipt_type | string | Receipt type code (e.g. RE-ifms083-RC) |
 | payer_name | string | Name of the payer / depositor |
 | account_head | string | Primary revenue head the receipt is credited to (e.g. `R0175 Rent from Shops`) |
-| amount | float | Receipt amount |
+| amount | float | Total from the monthly report, falling back to the receipt header |
 | audit_recovery | float | Audit recovery amount on the primary account head |
 | payment_mode | string | Payment instrument type (e.g. Cash, DD, Cheque) |
 | instrument_bank | string | Bank and branch for the payment instrument, when applicable |
 | instrument_number | string | Payment instrument (DD/cheque) number |
 | instrument_date | date | Payment instrument date |
 | receipt_items | JSON | All revenue heads on the receipt, each `{head, amount, audit_recovery}` |
+| receipt_instruments | string | JSON array of all returned instruments; older single-instrument captures may use only the scalar columns |
 | year | int32 | Reporting year |
 | month | int32 | Reporting month |
 
@@ -237,20 +242,48 @@ deduction breakdown.
 | saved | int64 | Draft/saved status flag |
 | certifications | string | JSON array of certification statements |
 | bill_items | string | JSON array of bill line items (`caption`, `nature`, `value`) |
-| files | string | JSON array of attached files (`name`, `type`, `remarks`) |
+| files | string | JSON array of attachment metadata (see [Attachments](#attachments)) |
 | approvals | string | JSON array of the approval chain (`name`, `date`, `remarks`, `system_type`, `id`) |
+| deductions | string | Complete source deduction object as JSON |
 | year | int32 | Reporting year |
 | month | int32 | Reporting month |
+
+## Attachments
+
+`files` is a JSON array of available metadata: `name`, `type`, `remarks`,
+`storage_suffix`, `work_bill_reference` and `attachment_id`. Optional `url`
+values preserve exact source locators where they differ from the derived URL,
+including filenames whose whitespace or HTML entities differ from their display
+names. Reconstruct other URLs from the filename and storage suffix:
+
+```python
+from urllib.parse import quote
+
+def attachment_url(item):
+    if item.get("url"):
+        return item["url"]
+    if "name" not in item or "storage_suffix" not in item:
+        return None
+    return ("https://accounts.bbmp.gov.in/vssIFMS/Files"
+            + quote(str(item["storage_suffix"] or ""), safe="/")
+            + "/" + quote(str(item["name"]), safe=""))
+```
+
+Both source keys `raddl` (work payments) and `rAddl` (DC bills) supply the storage
+suffix. Preserve references such as `-1`; a missing suffix is an unresolved
+locator, and must not be guessed. Only metadata is collected; document contents
+are not downloaded. The DC photo endpoint returned an identical 76-image
+catalogue for 32 different IDs, so no per-bill image association is inferred.
 
 ## Pipeline
 
 Various options are available when running `fetch.py`:
 
 ```sh
-# Rebuild the bills dataset from the Public View portal
+# Update the bills dataset from the Public View portal
 uv run fetch.py --parse
 
-# Rebuilt the datasets from the IFMS portal
+# Update the datasets from the IFMS portal
 uv run fetch.py --source ifms --parse
 
 # Limit a routine run to recent months
@@ -260,27 +293,21 @@ uv run fetch.py --recent 3 --parse
 uv run fetch.py --period 2024,2025-01
 uv run fetch.py --source ifms --types payments,receipts --parse
 
-# Repair missing or partial details using lists already on disk
-uv run fetch.py --skip lists
+# Retry pending details from Parquet metadata
+uv run fetch.py --skip lists --parse
 
 # Force a detail refresh when portal-side changes are not visible in its lists
 uv run fetch.py --recent 3 --refresh --parse
 ```
 
-Various options are available when running `parse.py`:
+To fetch and parse separately, select a batch explicitly:
 
 ```sh
-# Update datasets from changed raw files already on disk
-uv run parse.py
-
-# Rebuild from all available raw JSON
-uv run parse.py --reparse
-
-# Parse the raw files of a specific source
-uv run parse.py --source ifms
+uv run fetch.py --source ifms --batch raw/ifms-batch.jsonl
+uv run parse.py --batch raw/ifms-batch.jsonl
 ```
 
-Incremental parsing detects changed raw files, replaces existing rows by their stable
-portal IDs, and keeps full detail rows when older raw files are no longer present.
-Changed and incomplete detail refreshes remain queued across interrupted or list-only
-runs, and are removed from the queue only after every fresh endpoint succeeds.
+Incremental runs use published Parquet files, with fingerprints and pending retries
+stored in their metadata; no previous raw files are required. Commit Parquet and
+CSV together. The default scope is three months; use `--all` to scan every period.
+`parse.py` requires `--batch`; `--reparse` is no longer supported.
