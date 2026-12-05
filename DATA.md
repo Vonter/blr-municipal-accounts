@@ -15,8 +15,18 @@ Each dataset is published as a Parquet file and an equivalent zipped CSV.
 The two formats carry identical rows and columns.
 
 Amounts are in Indian Rupees. Dates are calendar dates (`YYYY-MM-DD`); the
-`approval_date` fields also carry a time component. Rows are ordered
-in reverse chronological order.
+`approval_date` fields also carry a time component. Rows are ordered using
+the following row order, with null sort values last:
+
+| Dataset | Primary order (descending) | Tie-breaker (ascending) |
+|---------|----------------------------|-------------------------|
+| Bills | `rtgs_date` | `work_bill_id` |
+| Payments | `rtgs_date` | `work_bill_id` |
+| Receipts | `year`, then `month` | `receipt_id` |
+| DC bills | `date` | `dc_bill_id` |
+
+IDs are strings, so tie-breakers use lexicographic order. Use these IDs to
+identify records across refreshes; row positions can change.
 
 `year` and `month` are the reporting period the row was listed under at source.
 They are kept alongside `date` because they both can vary. For
